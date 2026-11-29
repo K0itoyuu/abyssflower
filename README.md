@@ -1,213 +1,151 @@
 # Abyssflower
 
-A high-performance JVM bytecode decompiler written in Rust, with first-class Kotlin support.
+A Kotlin-first JVM decompiler written in Rust.
 
-Abyssflower reads `.class` files and produces idiomatic Kotlin (or Java) source code, leveraging Kotlin metadata (protobuf) to restore language-specific constructs that are erased at the bytecode level.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-## Features
+Abyssflower turns `.class` files back into readable Kotlin, using the Kotlin
+`@Metadata` annotation to restore constructs that the bytecode erases: data
+classes, companions, extension receivers, nullability, and expression idioms.
+Java output is available for classes without usable Kotlin metadata.
 
-**Kotlin-aware decompilation**
-- `data class` with `val`/`var` constructor parameters — synthetic methods (`copy`, `componentN`, `hashCode`, `equals`, `toString`) are filtered
-- `object` / `companion object` / `sealed class` / `enum class`
-- Extension functions with `this` receiver restoration
-- `operator` / `inline` / `infix` / `suspend` / `tailrec` / `reified` modifiers
-- Nullable types (`T?`) and function types (`(T) -> R`)
-- Generic type constraints (`T : Comparable<T>`) with `in`/`out` variance
+## 0.4.0
 
-**Expression-level recovery**
-- `?.` safe calls and `?:` Elvis operator (stack-based pattern detection)
-- String templates: `"Hello, ${name}!"` from `StringBuilder` chains
-- `when` expressions with enum constant name resolution
-- `if`/`else` expression rendering (ternary patterns)
-- Destructuring declarations: `val (a, b) = pair`
-- `for (item in collection)` loop restoration from `iterator`/`hasNext`/`next`
-- Range expressions: `for (i in 1..10)`
-- Default parameter values extracted from `$default` synthetic methods
-- Property initializers from `<init>`/`<clinit>` bytecode
+This release adds bounded-batch archive output, incremental bulk APIs, and
+recovery fixes verified against official Kotlin compiler fixtures.
 
-**Performance**
-- Zero JVM startup cost — native Rust binary
-- Parallel class parsing and Kotlin source-unit rendering
-- Indexed cross-class lookup for grouped Kotlin decompilation
-- Single-file, directory, and whole-archive processing
+Download a native executable from [the 0.4.0 release](https://github.com/K0itoyuu/abyssflower/releases/tag/v0.4.0):
 
-## Usage
+| Platform | x86_64 | ARM64 |
+| --- | --- | --- |
+| Linux | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-linux-x86_64) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-linux-aarch64) |
+| macOS | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-macos-x86_64) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-macos-aarch64) |
+| Windows | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-windows-x86_64.exe) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-windows-aarch64.exe) |
 
-### CLI
+The release also includes shared libraries and a
+[SHA256SUMS](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/SHA256SUMS)
+file. On Linux and macOS, run `chmod +x` on the downloaded executable.
+
+## Quick start
+
+To build from source, use a stable Rust toolchain with Cargo ([rustup](https://rustup.rs/))
+and run the commands below from the repository root. Decompiling `.class` files needs
+no Java, Kotlin, or JVM runtime. Recompiling the Kotlin fixtures for the
+comparison suite is separate and does need a JDK and compiler.
 
 ```bash
-abyssflower <class-file>
-abyssflower file1.class file2.class ...
-abyssflower <class-file> -o <output-dir>
-abyssflower <classes-directory> -o <output-dir>
-abyssflower --jar app.jar -o <output-dir>
-abyssflower --jar app.jar --entry com/example/Main.class
+# Build and decompile one checked-in Kotlin fixture to stdout
+cargo run --release --quiet -- \
+  tests/kotlin_classes/safe_call/SafeCallWithElvisFoldingKt.class
 ```
 
-Output language can be selected explicitly with `--java`, `--kotlin`, or
-`--auto` (the default). `--kotlin` fails when valid Kotlin metadata is not
-present; `--auto` falls back to Java and reports a diagnostic when malformed
-Kotlin metadata is encountered. Invalid arguments exit with status 2, runtime
-decompilation or I/O failures with status 1, and successful runs with status 0.
-Complete archives and directory inputs require `--output`; archive entries and
-individual class files may still be written to stdout. Batch inputs are parsed
-in parallel, while related Kotlin classes share one indexed group context so
-nested classes, companions, and multi-file facades can be merged consistently.
-
-Inputs are resource-bounded by default: class files and uncompressed archive
-entries are limited to 64 MiB, while the archive itself is limited to 512 MiB.
-The limits can be reduced or raised with `--max-class-size`,
-`--max-archive-size`, and `--max-archive-entry-size`. Source files written with
-`-o` are derived from validated JVM class names and remain below that output
-directory.
-
-```bash
-$ abyssflower Person.class
-// Decompiled from: Person.class
-package pkg
-
-data class Person(val name: String, val age: Int) {
-    fun greet(): String {
-        return "Hello, ${this.name}!"
-    }
+```kotlin
+// Decompiled from: tests/kotlin_classes/safe_call/SafeCallWithElvisFoldingKt.class
+fun String.foo(): String? {
+        return null
+}
+fun test(a: String?, b: String?, c: String): String {
+        return a ?: (b?.foo()) ?: c
+}
+fun box(): String {
+        return test(null, "abc", "OK")
 }
 ```
 
-### MCP Server (AI Assistant Integration)
+This is the actual, unedited output from the command above, with body
+indentation preserved as emitted. Use `-o <dir>` for directories and complete
+archives, or `--jar app.jar` for a whole JAR. The same build also exposes an MCP
+server (`--mcp`) and a shared library with a C ABI; see [Usage](docs/USAGE.md)
+for the full flag and interface reference.
 
-Run as an [MCP](https://modelcontextprotocol.io) server over stdio, exposing decompilation tools to AI assistants like Claude:
+## What it does
 
-```bash
-abyssflower --mcp
-```
+- **Recovers Kotlin declarations.** Data classes with `val`/`var` parameters,
+  objects and companions, sealed hierarchies, enums, generic bounds and
+  variance, nullable and function types, extension receivers, default
+  arguments, property initializers, and operator/infix/tailrec modifiers.
+- **Recovers Kotlin expressions.** Safe calls, Elvis chains, string templates,
+  destructuring declarations, ranges, and iterator-based `for` loops, rather
+  than leaving their lowered bytecode patterns in the source.
+- **Runs on real inputs, and embeds.** Single files, directories, and JARs with
+  bounded-parallel parsing and input limits; the same build also serves an MCP
+  server and a C ABI shared library. Java output handles classes without
+  metadata.
 
-**Claude Desktop configuration** (`claude_desktop_config.json`):
+## Correctness evidence
 
-```json
-{
-  "mcpServers": {
-    "abyssflower": {
-      "command": "/path/to/abyssflower",
-      "args": ["--mcp"]
-    }
-  }
-}
-```
+The Kotlin fixtures are unmodified files from JetBrains' official Kotlin
+compiler TestData, pinned to Kotlin 2.2.0. In the measured comparison on
+Windows, with recompiled output isolated from the originals:
 
-**Exposed tools:**
+| Check | Result |
+| --- | ---: |
+| Fixtures decompiled | 29 / 29 |
+| Recompiled successfully | 29 / 29 |
+| Original `box()` results matched | 29 / 29 |
+| Additional client probes matched | 6 / 6 |
+| Input variants matched | 7 / 7 |
 
-| Tool | Parameters | Description |
-|------|-----------|-------------|
-| `decompile_file` | `path` | Decompile a .class file at the given path |
-| `decompile_jar_entry` | `jar_path`, `class_path` | Decompile a class entry from inside a JAR |
-| `decompile_bytes` | `bytes_base64` | Decompile from base64-encoded .class bytes |
+Every original `box()` returned `OK`. These results cover this included corpus,
+not arbitrary inputs. See [the measured comparison](tests/kotlin_data/COMPARISON.md)
+and [fixture provenance](tests/kotlin_data/README.md).
 
-### Shared Library (DLL / SO / dylib)
+## Performance
 
-Build produces a shared library alongside the CLI binary:
+The release tag `v0.3.1` (commit `2dcc6c9907d5704669786dacebc8535a272132a7`)
+was built and compared with a 0.4.0 development snapshot on Windows 10 x86_64,
+using rustc 1.99.0, release `--no-default-features`, an identical `Cargo.lock`,
+and four Rayon workers. Both binaries decompiled the same 2,048-class synthetic
+Java archive through the full CLI. Five measured runs per binary followed one
+excluded warmup, alternating between the two builds.
 
-| Platform | File |
-|----------|------|
-| Windows | `abyssflower_lib.dll` |
-| Linux | `libabyssflower_lib.so` |
-| macOS | `libabyssflower_lib.dylib` |
+| Measurement | v0.3.1 tag | 0.4.0 development |
+| --- | ---: | ---: |
+| Median elapsed time, full CLI | 1.875 s | 1.474 s (21.4% less) |
+| Sampled peak working set | 39.47 MiB | 6.78 MiB (82.8% less) |
+| Emitted source files with matching SHA-256 | 2,048 | 2,048 |
 
-**C API:**
+Elapsed time includes process startup, archive decompression, rendering, and
+source writes. Peak working set is the native process peak sampled every 5 ms.
+Every one of the 2,048 output files matched between versions across all twelve
+runs. These are workload-specific results, not a universal speedup guarantee,
+and the working-set figure is neither a heap measurement nor an allocation
+count.
 
-```c
-// Decompile from raw bytes (auto-detects Kotlin/Java)
-char* abyssflower_decompile(const uint8_t* data, size_t len);
+Method, limits, and per-run data are in
+[Performance and memory](docs/PERFORMANCE.md#031-to-040-development), with the
+[raw benchmark report](docs/benchmarks/v0.3.1-v0.4.0.json) checked in alongside
+it. Earlier workspace-only measurements there are distinct from this release-tag
+comparison.
 
-// Decompile forcing Java output
-char* abyssflower_decompile_java(const uint8_t* data, size_t len);
+## Limitations
 
-// Decompile a .class file by path
-char* abyssflower_decompile_file(const char* path);
+- Java decompilation is supported, but Kotlin reconstruction is the focus.
+- Kotlin output may differ in token form while still recompiling: explicit
+  types, equivalent expression shapes, declaration order, and split source
+  files are expected differences.
+- Metadata is required to recover Kotlin constructs; `--kotlin` therefore fails
+  on classes without valid Kotlin metadata.
+- Suspended-code and heavily inlined bodies may come back structurally correct
+  but less idiomatic than their source.
 
-// Decompile a class entry from a JAR file
-char* abyssflower_decompile_jar_entry(const char* jar_path, const char* class_path);
+## Documentation
 
-// Free a returned string (must call after using the result)
-void abyssflower_free(char* ptr);
-
-// Get version (static, do NOT free)
-const char* abyssflower_version();
-```
-
-**Python example:**
-
-```python
-import ctypes
-
-lib = ctypes.CDLL("abyssflower_lib.dll")  # or .so / .dylib
-lib.abyssflower_decompile_file.restype = ctypes.c_void_p
-lib.abyssflower_decompile_file.argtypes = [ctypes.c_char_p]
-lib.abyssflower_decompile_jar_entry.restype = ctypes.c_void_p
-lib.abyssflower_decompile_jar_entry.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
-lib.abyssflower_free.argtypes = [ctypes.c_void_p]
-
-# Decompile a file
-ptr = lib.abyssflower_decompile_file(b"Person.class")
-print(ctypes.string_at(ptr).decode())
-lib.abyssflower_free(ptr)
-
-# Decompile from a JAR
-ptr = lib.abyssflower_decompile_jar_entry(b"app.jar", b"com/example/Main.class")
-print(ctypes.string_at(ptr).decode())
-lib.abyssflower_free(ptr)
-```
-
-**C/C++ example:**
-
-```c
-#include <stdio.h>
-#include <stdint.h>
-
-extern char* abyssflower_decompile_file(const char* path);
-extern void abyssflower_free(char* ptr);
-
-int main() {
-    char* result = abyssflower_decompile_file("Person.class");
-    if (result) {
-        printf("%s\n", result);
-        abyssflower_free(result);
-    }
-    return 0;
-}
-```
-
-## Building
-
-```bash
-cargo build --release
-```
-
-The binary is at `target/release/abyssflower`.
-
-### Running tests
-
-```bash
-cargo test
-cargo test --no-default-features
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-```
-
-## How It Works
-
-1. **Class file parsing** — reads the constant pool, fields, methods, attributes, and Kotlin metadata annotation
-2. **Kotlin metadata decoding** — deserializes the protobuf-encoded `@Metadata` annotation to recover type information, generics, modifiers, and class structure
-3. **CFG construction** — builds a control flow graph from bytecode instructions
-4. **Structural recovery** — converts the CFG into a structured statement tree (if/else, loops, switch/when, try/catch) using dominator-based analysis
-5. **Stack simulation** — simulates the JVM operand stack to recover expressions from bytecode
-6. **Kotlin rendering** — renders the structured IR as idiomatic Kotlin, applying pattern detection for `?.`, `?:`, string templates, destructuring, ranges, and other Kotlin idioms
+- [Usage](docs/USAGE.md) — full CLI, MCP server, C/Python FFI, build and test.
+- [Performance and memory](docs/PERFORMANCE.md) — workloads and bulk-output APIs.
+- [v0.3.1 vs 0.4.0 benchmark report](docs/benchmarks/v0.3.1-v0.4.0.json) — raw samples and hashes.
+- [Kotlin fixture comparison](tests/kotlin_data/COMPARISON.md) — measured results.
+- [Fixture provenance](tests/kotlin_data/README.md) — pinned sources and rebuilds.
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
 
 ## Acknowledgments
 
-- [Vineflower](https://github.com/Vineflower/vineflower) — the state-of-the-art Java/Kotlin decompiler whose output quality served as the benchmark target for this project. Vineflower's Kotlin plugin demonstrated that metadata-driven decompilation is both feasible and valuable.
-- [Fernflower](https://github.com/fesh0r/fernflower) — the foundational analytical decompiler that Vineflower builds upon, originally created by Stiver.
-- [JetBrains](https://www.jetbrains.com/) — for the Kotlin language, its well-designed metadata format, and the protobuf schema that makes metadata-driven decompilation possible.
+- [Vineflower](https://github.com/Vineflower/vineflower) — a benchmark target for
+  Java/Kotlin decompilation quality.
+- [Fernflower](https://github.com/fesh0r/fernflower) — the analytical decompiler
+  Vineflower builds on.
+- [JetBrains](https://www.jetbrains.com/) — the Kotlin language and its metadata
+  format.

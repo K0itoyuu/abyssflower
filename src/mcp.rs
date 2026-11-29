@@ -78,10 +78,13 @@ impl AbyssflowerMcp {
     )]
     pub async fn decompile_file(&self, params: Parameters<DecompileFileParams>) -> String {
         let params = params.0;
-        match Decompiler::default().decompile_file(&params.path) {
-            Ok(output) => output.source,
-            Err(e) => format!("Error decompiling file '{}': {}", params.path, e),
-        }
+        run_blocking(
+            move || match Decompiler::default().decompile_file(&params.path) {
+                Ok(output) => output.source,
+                Err(e) => format!("Error decompiling file '{}': {}", params.path, e),
+            },
+        )
+        .await
     }
 
     /// Decompile a class entry from inside a JAR/ZIP archive.
@@ -91,13 +94,16 @@ impl AbyssflowerMcp {
     )]
     pub async fn decompile_jar_entry(&self, params: Parameters<DecompileJarEntryParams>) -> String {
         let params = params.0;
-        match Decompiler::default().decompile_jar_entry(&params.jar_path, &params.class_path) {
-            Ok(output) => output.source,
-            Err(error) => format!(
-                "Error decompiling '{}' from '{}': {}",
-                params.class_path, params.jar_path, error
-            ),
-        }
+        run_blocking(move || {
+            match Decompiler::default().decompile_jar_entry(&params.jar_path, &params.class_path) {
+                Ok(output) => output.source,
+                Err(error) => format!(
+                    "Error decompiling '{}' from '{}': {}",
+                    params.class_path, params.jar_path, error
+                ),
+            }
+        })
+        .await
     }
 
     /// Decompile from base64-encoded .class file bytes.
@@ -114,10 +120,13 @@ impl AbyssflowerMcp {
                 DEFAULT_MAX_CLASS_SIZE
             );
         }
-        match base64::engine::general_purpose::STANDARD.decode(&params.bytes_base64) {
-            Ok(bytes) => decompile_bytes_impl(&bytes),
-            Err(e) => format!("Error decoding base64: {}", e),
-        }
+        run_blocking(move || {
+            match base64::engine::general_purpose::STANDARD.decode(&params.bytes_base64) {
+                Ok(bytes) => decompile_bytes_impl(&bytes),
+                Err(e) => format!("Error decoding base64: {}", e),
+            }
+        })
+        .await
     }
 }
 
@@ -130,6 +139,13 @@ fn base64_length_within_limit(encoded_len: u64, decoded_limit: u64) -> bool {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
+
+async fn run_blocking(operation: impl FnOnce() -> String + Send + 'static) -> String {
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(source) => source,
+        Err(error) => format!("Error running decompiler: {error}"),
+    }
+}
 
 fn decompile_bytes_impl(bytes: &[u8]) -> String {
     match Decompiler::default().decompile_bytes(bytes) {

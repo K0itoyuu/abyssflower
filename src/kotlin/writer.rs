@@ -1,5 +1,5 @@
 use super::body_writer::{
-    decompile_kotlin_body, decompile_kotlin_body_with_bindings, decompile_kotlin_function_object,
+    decompile_kotlin_body_in_group, decompile_kotlin_function_object,
     decompile_kotlin_suspend_lambda, kotlinize_lambda_bootstrap, kt_render_expr,
     split_top_level_arguments,
 };
@@ -22,7 +22,7 @@ use crate::types::descriptor::MethodDescriptor;
 use crate::types::java_type::{JavaType, TypeKind};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KotlinSourceUnit {
@@ -34,10 +34,14 @@ pub(crate) struct KotlinGroupContext<'a> {
     classes: &'a [ClassFile],
     by_name: HashMap<&'a str, &'a ClassFile>,
     function_objects: OnceLock<Vec<(String, String, usize)>>,
+    metadata: HashMap<&'a str, KotlinMetadata>,
+    enum_mappings: OnceLock<HashMap<(String, String), HashMap<i32, String>>>,
+    lambda_bootstraps: HashMap<&'a str, OnceLock<Arc<HashMap<u16, LambdaBootstrap>>>>,
+    initializer_values: HashMap<&'a str, OnceLock<HashMap<String, String>>>,
 }
 
 impl<'a> KotlinGroupContext<'a> {
-    fn new(classes: &'a [ClassFile]) -> Self {
+    pub(crate) fn new(classes: &'a [ClassFile]) -> Self {
         Self {
             classes,
             by_name: classes
@@ -45,11 +49,197 @@ impl<'a> KotlinGroupContext<'a> {
                 .map(|class| (class.this_class.as_str(), class))
                 .collect(),
             function_objects: OnceLock::new(),
+            metadata: classes
+                .par_iter()
+                .filter_map(|class| {
+                    Some((
+                        class.this_class.as_str(),
+                        parse_kotlin_metadata(get_kotlin_annotations(class)?)?,
+                    ))
+                })
+                .collect(),
+            enum_mappings: OnceLock::new(),
+            lambda_bootstraps: classes
+                .iter()
+                .map(|class| (class.this_class.as_str(), OnceLock::new()))
+                .collect(),
+            initializer_values: classes
+                .iter()
+                .map(|class| (class.this_class.as_str(), OnceLock::new()))
+                .collect(),
         }
     }
 
     pub(crate) fn get(&self, class_name: &str) -> Option<&'a ClassFile> {
         self.by_name.get(class_name).copied()
+    }
+
+    pub(crate) fn metadata(&self, class_name: &str) -> Option<&KotlinMetadata> {
+        self.metadata.get(class_name)
+    }
+
+    pub(crate) fn lambda_bootstrap(&self, class: &ClassFile) -> Arc<HashMap<u16, LambdaBootstrap>> {
+        Arc::clone(
+            self.lambda_bootstraps[class.this_class.as_str()].get_or_init(|| {
+                let mut bootstraps = build_lambda_bootstrap(class);
+                kotlinize_lambda_bootstrap(class, &mut bootstraps);
+                Arc::new(bootstraps)
+            }),
+        )
+    }
+
+    fn initializer_value(&self, class: &ClassFile, name: &str) -> Option<String> {
+        self.initializer_values[class.this_class.as_str()]
+            .get_or_init(|| {
+                let bootstraps = self.lambda_bootstrap(class);
+                let initializers = class
+                    .methods
+                    .iter()
+                    .filter(|method| method.is_constructor() || method.name == "<clinit>")
+                    .filter_map(|method| {
+                        let code = method.code()?;
+                        let context = RenderContext::for_method(
+                            code,
+                            class,
+                            method.is_static(),
+                            &method.descriptor,
+                            &[],
+                        )
+                        .with_shared_lambda_bootstrap(Arc::clone(&bootstraps));
+                        Some((method, context.simulate(&code.instructions, vec![])))
+                    });
+                let mut values = HashMap::new();
+                for (method, result) in initializers {
+                    let mut recovered = recover_field_values(
+                        &result.stmts,
+                        &class.this_class,
+                        &method.descriptor,
+                        method.is_static(),
+                        self,
+                    );
+                    for field in class
+                        .fields
+                        .iter()
+                        .filter(|field| field.is_static() == method.is_static())
+                    {
+                        if values.contains_key(&field.name) {
+                            continue;
+                        }
+                        let value = recovered.remove(&field.name).or_else(|| {
+                            recover_run_catching_class_probe(class, method, &field.name)
+                        });
+                        if let Some(value) = value {
+                            values.insert(field.name.clone(), value);
+                        }
+                    }
+                }
+                values
+            })
+            .get(name)
+            .cloned()
+    }
+
+    pub(crate) fn enum_mapping(&self, owner: &str, field: &str) -> Option<&HashMap<i32, String>> {
+        self.enum_mappings
+            .get_or_init(|| {
+                let mut mappings = HashMap::<(String, String), HashMap<i32, String>>::new();
+                for class in self.classes {
+                    let Some(code) = class
+                        .methods
+                        .iter()
+                        .find(|method| method.name == "<clinit>")
+                        .and_then(|method| method.code())
+                    else {
+                        continue;
+                    };
+                    let cfg = crate::cfg::builder::build(code);
+                    let context = RenderContext::new(code, class, true);
+                    let mut local_mappings = HashMap::<u16, HashMap<i32, String>>::new();
+                    let mut exported_arrays = Vec::new();
+                    for block in cfg.real_blocks() {
+                        for statement in context.simulate(&block.instructions, vec![]).stmts {
+                            if let Expr::Field {
+                                dir: FieldDir::Put,
+                                owner,
+                                name,
+                                value: Some(value),
+                                ..
+                            } = &statement
+                            {
+                                if let Expr::LocalVar(local) = value.as_ref() {
+                                    exported_arrays.push((owner.clone(), name.clone(), local.slot));
+                                }
+                            }
+                            let Expr::ArrayStore {
+                                array,
+                                index,
+                                value,
+                            } = statement
+                            else {
+                                continue;
+                            };
+                            let Expr::Invoke {
+                                name: ordinal,
+                                object: Some(constant),
+                                ..
+                            } = *index
+                            else {
+                                continue;
+                            };
+                            let Expr::Field {
+                                owner: enum_owner,
+                                name: entry,
+                                object: None,
+                                ..
+                            } = *constant
+                            else {
+                                continue;
+                            };
+                            let Expr::Const(ConstExpr {
+                                value: ConstValue::Int(value),
+                                ..
+                            }) = *value
+                            else {
+                                continue;
+                            };
+                            if ordinal == "ordinal" {
+                                let label = format!(
+                                    "{}.{}",
+                                    kotlin_class_name(&enum_owner),
+                                    kotlin_identifier(&entry)
+                                );
+                                match *array {
+                                    Expr::Field {
+                                        owner,
+                                        name,
+                                        object: None,
+                                        ..
+                                    } => {
+                                        mappings
+                                            .entry((owner, name))
+                                            .or_default()
+                                            .insert(value, label);
+                                    }
+                                    Expr::LocalVar(local) => {
+                                        local_mappings
+                                            .entry(local.slot)
+                                            .or_default()
+                                            .insert(value, label);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    for (owner, name, slot) in exported_arrays {
+                        if let Some(values) = local_mappings.remove(&slot) {
+                            mappings.insert((owner, name), values);
+                        }
+                    }
+                }
+                mappings
+            })
+            .get(&(owner.to_owned(), field.to_owned()))
     }
 
     pub(crate) fn function_objects(&self) -> &[(String, String, usize)] {
@@ -72,12 +262,6 @@ impl<'a> KotlinGroupContext<'a> {
 /// Check if a class file is a Kotlin class (has @kotlin/Metadata).
 pub fn is_kotlin_class(cf: &ClassFile) -> bool {
     get_kotlin_annotations(cf).is_some()
-}
-
-pub(crate) fn has_valid_kotlin_metadata(cf: &ClassFile) -> bool {
-    get_kotlin_annotations(cf)
-        .and_then(parse_kotlin_metadata)
-        .is_some()
 }
 
 /// Get RuntimeVisibleAnnotations from a class file.
@@ -120,18 +304,34 @@ fn render_kotlin_class_with_backing(
 /// inserted into their host and multi-file parts are merged into the facade.
 pub fn render_kotlin_group(classes: &[ClassFile]) -> Vec<KotlinSourceUnit> {
     let context = KotlinGroupContext::new(classes);
-    struct Entry<'a> {
-        class: &'a ClassFile,
-        metadata: KotlinMetadata,
+    let mut units = Vec::new();
+    let result: Result<(), std::convert::Infallible> =
+        render_kotlin_group_into(classes, &context, |unit| {
+            units.push(unit);
+            Ok(())
+        });
+    match result {
+        Ok(()) => units,
+        Err(never) => match never {},
     }
+}
 
+struct Entry<'a> {
+    class: &'a ClassFile,
+    metadata: &'a KotlinMetadata,
+}
+
+pub(crate) fn render_kotlin_group_into<E>(
+    classes: &[ClassFile],
+    context: &KotlinGroupContext<'_>,
+    mut emit: impl FnMut(KotlinSourceUnit) -> Result<(), E>,
+) -> Result<(), E> {
     let entries: Vec<Entry<'_>> = classes
         .par_iter()
         .filter_map(|class| {
-            let annotations = get_kotlin_annotations(class)?;
             Some(Entry {
                 class,
-                metadata: parse_kotlin_metadata(annotations)?,
+                metadata: context.metadata(&class.this_class)?,
             })
         })
         .collect();
@@ -139,6 +339,50 @@ pub fn render_kotlin_group(classes: &[ClassFile]) -> Vec<KotlinSourceUnit> {
         .iter()
         .map(|entry| entry.class.this_class.as_str())
         .collect();
+    let mut groups = BTreeMap::<String, Vec<Entry<'_>>>::new();
+    for entry in entries {
+        let root = match entry.metadata.kind {
+            MetadataKind::SyntheticClass => continue,
+            MetadataKind::MultiFilePart => multi_file_facade_name(entry.class, entry.metadata),
+            MetadataKind::Class => {
+                let mut class = entry.class;
+                let mut root = class.this_class.clone();
+                let mut skip = false;
+                while let Some(host) = immediate_kotlin_host(class) {
+                    if !available.contains(host.as_str()) {
+                        skip = nearest_available_host(&host, &available).is_some();
+                        break;
+                    }
+                    root = host;
+                    class = context.get(&root).unwrap();
+                }
+                if skip {
+                    continue;
+                }
+                root
+            }
+            _ => entry.class.this_class.clone(),
+        };
+        groups.entry(root).or_default().push(entry);
+    }
+    let groups = groups.into_values().collect::<Vec<_>>();
+    for batch in groups.chunks(rayon::current_num_threads().clamp(1, 16)) {
+        let rendered = batch
+            .par_iter()
+            .map(|entries| render_entries(entries, context, &available))
+            .collect::<Vec<_>>();
+        for unit in rendered.into_iter().flatten() {
+            emit(unit)?;
+        }
+    }
+    Ok(())
+}
+
+fn render_entries(
+    entries: &[Entry<'_>],
+    context: &KotlinGroupContext<'_>,
+    available: &HashSet<&str>,
+) -> Vec<KotlinSourceUnit> {
     let mut units = BTreeMap::<String, String>::new();
     let mut nested = Vec::<(String, String, Option<String>)>::new();
     let mut multi_parts = BTreeMap::<String, Vec<String>>::new();
@@ -157,21 +401,21 @@ pub fn render_kotlin_group(classes: &[ClassFile]) -> Vec<KotlinSourceUnit> {
             MetadataKind::SyntheticClass => RenderedEntry::Skip,
             MetadataKind::MultiFileFacade => RenderedEntry::MultiFileFacade(
                 entry.class.this_class.clone(),
-                package_prefix(entry.class, &entry.metadata),
+                package_prefix(entry.class, entry.metadata),
             ),
             MetadataKind::MultiFilePart => {
-                let facade = multi_file_facade_name(entry.class, &entry.metadata);
+                let facade = multi_file_facade_name(entry.class, entry.metadata);
                 let body = source_body(&render_kotlin_class_with_backing(
                     entry.class,
                     None,
-                    &context,
+                    context,
                 ));
                 RenderedEntry::MultiFilePart(facade, body)
             }
             MetadataKind::Class => {
                 let immediate_host = immediate_kotlin_host(entry.class);
                 let backing = immediate_host.as_ref().and_then(|host| context.get(host));
-                let source = render_kotlin_class_with_backing(entry.class, backing, &context);
+                let source = render_kotlin_class_with_backing(entry.class, backing, context);
                 if let Some(host) = immediate_host {
                     if available.contains(host.as_str()) {
                         let enum_entry = entry
@@ -195,7 +439,7 @@ pub fn render_kotlin_group(classes: &[ClassFile]) -> Vec<KotlinSourceUnit> {
                     // metadata units. If a real outer source unit exists, the
                     // implementation class belongs to that unit and must not
                     // become a standalone Kotlin file.
-                    if nearest_available_host(&host, &available).is_some() {
+                    if nearest_available_host(&host, available).is_some() {
                         return RenderedEntry::Skip;
                     }
                 }
@@ -203,7 +447,7 @@ pub fn render_kotlin_group(classes: &[ClassFile]) -> Vec<KotlinSourceUnit> {
             }
             MetadataKind::FileFacade => RenderedEntry::Unit(
                 entry.class.this_class.clone(),
-                render_kotlin_class_with_backing(entry.class, None, &context),
+                render_kotlin_class_with_backing(entry.class, None, context),
             ),
         })
         .collect();
@@ -351,7 +595,7 @@ fn insert_nested_declaration(host: &mut String, child: &str) {
     if let Some(close) = host.rfind('}') {
         host.insert_str(close, &format!("\n{}\n", declaration));
     } else {
-        host.push_str(&declaration);
+        *host = format!("{} {{\n{}\n}}\n", host.trim_end(), declaration);
     }
 }
 
@@ -423,8 +667,7 @@ fn try_render_kotlin_class_with_backing(
     backing: Option<&ClassFile>,
     context: &KotlinGroupContext<'_>,
 ) -> Option<String> {
-    let anns = get_kotlin_annotations(cf)?;
-    let metadata = parse_kotlin_metadata(anns)?;
+    let metadata = context.metadata(&cf.this_class)?;
 
     let mut out = String::new();
 
@@ -540,12 +783,12 @@ fn render_class_decl(
     // Primary constructor (for data classes and regular classes)
     if cls.flags.is_data_class() || has_primary_constructor(cls) {
         if let Some(primary) = cls.constructors.first() {
-            header.push_str(&render_primary_constructor(primary, cls, cf));
+            header.push_str(&render_primary_constructor(primary, cls, cf, context));
         }
     }
 
     // Supertypes
-    let supers = render_supertypes(cls, &cls.type_parameters);
+    let supers = render_supertypes(cls, &cls.type_parameters, cf);
     if !supers.is_empty() {
         header.push_str(" : ");
         header.push_str(&supers);
@@ -610,7 +853,12 @@ fn has_primary_constructor(cls: &KClass) -> bool {
         && cls.flags.class_kind() != ClassKind::Object
 }
 
-fn render_primary_constructor(ctor: &KConstructor, cls: &KClass, cf: &ClassFile) -> String {
+fn render_primary_constructor(
+    ctor: &KConstructor,
+    cls: &KClass,
+    cf: &ClassFile,
+    context: &KotlinGroupContext<'_>,
+) -> String {
     if ctor.value_parameters.is_empty() {
         return String::new();
     }
@@ -624,7 +872,7 @@ fn render_primary_constructor(ctor: &KConstructor, cls: &KClass, cf: &ClassFile)
         _ => "",
     };
 
-    let defaults = extract_constructor_default_values(cf, ctor);
+    let defaults = extract_constructor_default_values(cf, ctor, context);
     let params: Vec<String> = ctor
         .value_parameters
         .iter()
@@ -674,7 +922,7 @@ fn render_primary_constructor(ctor: &KConstructor, cls: &KClass, cf: &ClassFile)
     }
 }
 
-fn render_supertypes(cls: &KClass, type_params: &[KTypeParameter]) -> String {
+fn render_supertypes(cls: &KClass, type_params: &[KTypeParameter], cf: &ClassFile) -> String {
     let kind = cls.flags.class_kind();
     let supers: Vec<String> = cls
         .supertypes
@@ -688,9 +936,40 @@ fn render_supertypes(cls: &KClass, type_params: &[KTypeParameter]) -> String {
             if kind == ClassKind::EnumClass && t.class_name.as_deref() == Some("kotlin/Enum") {
                 return false;
             }
+            if kind == ClassKind::AnnotationClass
+                && t.class_name.as_deref() == Some("kotlin/Annotation")
+            {
+                return false;
+            }
             true
         })
-        .map(|t| render_kotlin_type(t, type_params))
+        .map(|t| {
+            let mut name = render_kotlin_type(t, type_params);
+            if t.class_name.as_deref() == cf.super_class.as_deref()
+                && !matches!(kind, ClassKind::Interface | ClassKind::AnnotationClass)
+            {
+                let arguments = cf
+                    .methods
+                    .iter()
+                    .find(|method| method.is_constructor())
+                    .and_then(|constructor| {
+                        let names = cls
+                            .constructors
+                            .first()
+                            .map(|ctor| {
+                                ctor.value_parameters
+                                    .iter()
+                                    .map(|parameter| parameter.name.clone())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        recover_anonymous_super_arguments(cf, constructor, &names)
+                    })
+                    .unwrap_or_default();
+                name.push_str(&format!("({arguments})"));
+            }
+            name
+        })
         .collect();
     supers.join(", ")
 }
@@ -754,7 +1033,7 @@ fn render_class_body(
                 continue;
             }
         }
-        render_function(out, func, tp, in_interface, cf);
+        render_function(out, func, tp, in_interface, cf, context);
     }
 }
 
@@ -860,7 +1139,7 @@ fn render_property(
     }
 
     // Try to render custom getter body
-    if let Some(getter_body) = find_property_getter_body(cf, prop, 3) {
+    if let Some(getter_body) = find_property_getter_body(cf, prop, 3, context) {
         // Only show custom getter if it's not a simple field access
         let trimmed = getter_body.trim();
         if !trimmed.is_empty() && !is_simple_field_getter(trimmed, &prop.name) {
@@ -889,6 +1168,7 @@ fn render_function(
     type_params: &[KTypeParameter],
     in_interface: bool,
     cf: &ClassFile,
+    context: &KotlinGroupContext<'_>,
 ) {
     if let Some(context_types) = kotlin_context_receiver_types(cf, func) {
         if !context_types.is_empty() {
@@ -964,7 +1244,7 @@ fn render_function(
     out.push_str(&kotlin_identifier(&func.name));
 
     // Parameters — extract defaults from $default method
-    let defaults = extract_function_default_values(cf, func);
+    let defaults = extract_function_default_values(cf, func, context);
     out.push('(');
     let params: Vec<String> = func
         .value_parameters
@@ -1025,7 +1305,7 @@ fn render_function(
         out.push('\n');
     } else {
         // Try to find and decompile the method body from bytecode
-        let body = find_and_decompile(cf, func);
+        let body = find_and_decompile(cf, func, context);
         if let Some(body_text) = body {
             if body_text.trim().is_empty() {
                 out.push_str(" {}\n");
@@ -1059,7 +1339,7 @@ fn render_file_facade(
     }
 
     for func in &pkg.functions {
-        render_top_level_function(out, func, tp, cf);
+        render_top_level_function(out, func, tp, cf, context);
     }
 }
 
@@ -1118,7 +1398,7 @@ fn render_top_level_property(
         out.push_str("\n    get() = TODO(\"unrecovered property delegate\")\n");
     } else if prop.flags.is_lateinit() {
         out.push('\n');
-    } else if let Some(getter_body) = find_property_getter_body(cf, prop, 2) {
+    } else if let Some(getter_body) = find_property_getter_body(cf, prop, 2, context) {
         let trimmed = getter_body.trim();
         if !trimmed.is_empty() && !is_simple_field_getter(trimmed, &prop.name) {
             out.push_str("\n    get() {\n");
@@ -1139,6 +1419,7 @@ fn render_top_level_function(
     func: &KFunction,
     type_params: &[KTypeParameter],
     cf: &ClassFile,
+    context: &KotlinGroupContext<'_>,
 ) {
     if let Some(context_types) = kotlin_context_receiver_types(cf, func) {
         if !context_types.is_empty() {
@@ -1195,7 +1476,7 @@ fn render_top_level_function(
     }
 
     out.push_str(&kotlin_identifier(&func.name));
-    let defaults = extract_function_default_values(cf, func);
+    let defaults = extract_function_default_values(cf, func, context);
     out.push('(');
     let params: Vec<String> = func
         .value_parameters
@@ -1243,7 +1524,7 @@ fn render_top_level_function(
     }
 
     // Top-level function body decompilation
-    let body = find_and_decompile(cf, func);
+    let body = find_and_decompile(cf, func, context);
     if let Some(body_text) = body {
         if body_text.trim().is_empty() {
             out.push_str(" {}\n");
@@ -1261,8 +1542,40 @@ fn render_top_level_function(
 
 /// Find a method by name in the class file and decompile its body.
 /// Returns None if no matching method found or method has no Code attribute.
-fn find_and_decompile(cf: &ClassFile, func: &KFunction) -> Option<String> {
+fn find_and_decompile(
+    cf: &ClassFile,
+    func: &KFunction,
+    context: &KotlinGroupContext<'_>,
+) -> Option<String> {
     let method = find_kotlin_function_method(cf, func)?;
+    let method = if func.flags.is_suspend() {
+        method
+            .code()
+            .and_then(|code| {
+                code.instructions.iter().find_map(|instruction| {
+                    let InsnKind::Invoke { index, .. } = instruction.kind else {
+                        return None;
+                    };
+                    let reference = match cf.constant_pool.get(index).ok()? {
+                        CpEntry::Methodref(reference) | CpEntry::InterfaceMethodref(reference) => {
+                            reference
+                        }
+                        _ => return None,
+                    };
+                    (reference.class_name.as_ref() == cf.this_class
+                        && reference.name.as_ref() == format!("{}$suspendImpl", method.name))
+                    .then(|| {
+                        cf.methods.iter().find(|candidate| {
+                            candidate.name == reference.name.as_ref()
+                                && candidate.descriptor == reference.descriptor.as_ref()
+                        })
+                    })?
+                })
+            })
+            .unwrap_or(method)
+    } else {
+        method
+    };
     let descriptor = MethodDescriptor::parse(&method.descriptor).ok();
     let parameter_count = descriptor
         .as_ref()
@@ -1300,12 +1613,13 @@ fn find_and_decompile(cf: &ClassFile, func: &KFunction) -> Option<String> {
     }
     let dispatch_receiver_label = (func.receiver_type.is_some() && !method.is_static())
         .then(|| kotlin_dispatch_receiver_label(&cf.this_class));
-    crate::kotlin::body_writer::decompile_kotlin_body_with_bindings(
+    crate::kotlin::body_writer::decompile_kotlin_body_in_group(
         method,
         cf,
         2,
         &parameter_names,
         dispatch_receiver_label.as_deref(),
+        context,
     )
 }
 
@@ -1492,7 +1806,11 @@ fn kotlin_type_match_score(expected: &KType, actual: &JavaType) -> usize {
 
 /// Extract default parameter values by simulating each mask-controlled branch
 /// of a `$default` method or synthetic default constructor.
-fn extract_function_default_values(cf: &ClassFile, func: &KFunction) -> HashMap<usize, String> {
+fn extract_function_default_values(
+    cf: &ClassFile,
+    func: &KFunction,
+    context: &KotlinGroupContext<'_>,
+) -> HashMap<usize, String> {
     let jvm_name = func
         .jvm_signature
         .as_ref()
@@ -1569,7 +1887,7 @@ fn extract_function_default_values(cf: &ClassFile, func: &KFunction) -> HashMap<
                 candidate.map_or(names.len(), |descriptor| descriptor.params.len()),
                 "$synthetic".into(),
             );
-            extract_mask_default_values(cf, method, &names, hidden_parameter_count)
+            extract_mask_default_values(cf, method, &names, hidden_parameter_count, context)
         })
         .unwrap_or_default()
 }
@@ -1577,6 +1895,7 @@ fn extract_function_default_values(cf: &ClassFile, func: &KFunction) -> HashMap<
 fn extract_constructor_default_values(
     cf: &ClassFile,
     constructor: &KConstructor,
+    context: &KotlinGroupContext<'_>,
 ) -> HashMap<usize, String> {
     let expected = constructor
         .jvm_signature
@@ -1633,7 +1952,7 @@ fn extract_constructor_default_values(
                 .map(|parameter| parameter.name.clone())
                 .collect::<Vec<_>>();
             names.resize(count, "$synthetic".into());
-            extract_mask_default_values(cf, method, &names, 0)
+            extract_mask_default_values(cf, method, &names, 0, context)
         })
         .unwrap_or_default()
 }
@@ -1643,6 +1962,7 @@ fn extract_mask_default_values(
     method: &crate::classfile::member::Method,
     parameter_names: &[String],
     parameter_index_offset: usize,
+    group: &KotlinGroupContext<'_>,
 ) -> HashMap<usize, String> {
     use crate::classfile::opcodes::opc;
 
@@ -1650,8 +1970,7 @@ fn extract_mask_default_values(
         return HashMap::new();
     };
     let mut defaults = HashMap::new();
-    let mut lambda_bootstrap = build_lambda_bootstrap(cf);
-    kotlinize_lambda_bootstrap(cf, &mut lambda_bootstrap);
+    let lambda_bootstrap = group.lambda_bootstrap(cf);
     let context = RenderContext::for_method(
         code,
         cf,
@@ -1659,7 +1978,7 @@ fn extract_mask_default_values(
         &method.descriptor,
         parameter_names,
     )
-    .with_lambda_bootstrap(&lambda_bootstrap);
+    .with_shared_lambda_bootstrap(lambda_bootstrap);
     let instructions = &code.instructions;
 
     for index in 0..instructions.len().saturating_sub(3) {
@@ -1755,7 +2074,12 @@ fn normalize_default_value(value: &str, parameter: &KValueParameter) -> String {
 
 /// Find a property getter method and decompile its body.
 /// Kotlin generates getter names like: getPropertyName, isPropertyName, or just propertyName.
-fn find_property_getter_body(cf: &ClassFile, prop: &KProperty, indent: usize) -> Option<String> {
+fn find_property_getter_body(
+    cf: &ClassFile,
+    prop: &KProperty,
+    indent: usize,
+    context: &KotlinGroupContext<'_>,
+) -> Option<String> {
     if let Some(signature) = prop
         .jvm_signature
         .as_ref()
@@ -1772,7 +2096,7 @@ fn find_property_getter_body(cf: &ClassFile, prop: &KProperty, indent: usize) ->
                 .is_none_or(|descriptor| method.descriptor == descriptor)
                 && method.code().is_some()
         })?;
-        return decompile_property_accessor_body(method, cf, prop, indent);
+        return decompile_property_accessor_body(method, cf, prop, indent, context);
     }
     let prop_name = &prop.name;
     // Try getter name patterns
@@ -1782,7 +2106,7 @@ fn find_property_getter_body(cf: &ClassFile, prop: &KProperty, indent: usize) ->
         for m in &cf.methods {
             if m.name == *getter_name && m.code().is_some() && !m.is_static() {
                 // Skip if this is a simple backing field getter (just returns this.field)
-                let body = decompile_property_accessor_body(m, cf, prop, indent)?;
+                let body = decompile_property_accessor_body(m, cf, prop, indent, context)?;
                 return Some(body);
             }
         }
@@ -1795,9 +2119,10 @@ fn decompile_property_accessor_body(
     cf: &ClassFile,
     prop: &KProperty,
     indent: usize,
+    context: &KotlinGroupContext<'_>,
 ) -> Option<String> {
     if prop.receiver_type.is_none() {
-        return decompile_kotlin_body(method, cf, indent);
+        return decompile_kotlin_body_in_group(method, cf, indent, &[], None, context);
     }
 
     let descriptor = MethodDescriptor::parse(&method.descriptor).ok()?;
@@ -1807,12 +2132,13 @@ fn decompile_property_accessor_body(
     }
     let dispatch_receiver_label =
         (!method.is_static()).then(|| kotlin_dispatch_receiver_label(&cf.this_class));
-    decompile_kotlin_body_with_bindings(
+    decompile_kotlin_body_in_group(
         method,
         cf,
         indent,
         &parameter_names,
         dispatch_receiver_label.as_deref(),
+        context,
     )
 }
 
@@ -1872,7 +2198,7 @@ fn get_field_initial_value(
         let computed = prop
             .flags
             .is_delegated()
-            .then(|| recover_computed_delegate(storage, &prop.name))
+            .then(|| recover_computed_delegate(storage, &prop.name, context))
             .flatten();
         return computed;
     };
@@ -1893,35 +2219,8 @@ fn get_field_initial_value(
         "<init>"
     };
 
-    let mut lambda_bootstrap = build_lambda_bootstrap(storage);
-    kotlinize_lambda_bootstrap(storage, &mut lambda_bootstrap);
-    for m in &storage.methods {
-        if m.name != init_method_name {
-            continue;
-        }
-        let code = match m.code() {
-            Some(c) => c,
-            None => continue,
-        };
-
-        let render_context =
-            RenderContext::for_method(code, storage, m.is_static(), &m.descriptor, &[])
-                .with_lambda_bootstrap(&lambda_bootstrap);
-        let result = render_context.simulate(&code.instructions, vec![]);
-        if let Some(value) = recover_field_value(
-            &result.stmts,
-            &storage.this_class,
-            prop_name,
-            &m.descriptor,
-            m.is_static(),
-            context,
-        ) {
-            return Some(value);
-        }
-
-        if let Some(value) = recover_run_catching_class_probe(storage, m, prop_name) {
-            return Some(value);
-        }
+    if let Some(value) = context.initializer_value(storage, prop_name) {
+        return Some(value);
     }
 
     // Kotlin deliberately omits writes for explicit JVM-default initializers
@@ -1949,7 +2248,11 @@ fn get_field_initial_value(
     None
 }
 
-fn recover_computed_delegate(cf: &ClassFile, prop_name: &str) -> Option<String> {
+fn recover_computed_delegate(
+    cf: &ClassFile,
+    prop_name: &str,
+    context: &KotlinGroupContext<'_>,
+) -> Option<String> {
     let getter_name = property_getter_names(prop_name).into_iter().next()?;
     let delegate_name = format!("{getter_name}$delegate");
     let method = cf
@@ -1969,7 +2272,7 @@ fn recover_computed_delegate(cf: &ClassFile, prop_name: &str) -> Option<String> 
             }
         })
         .collect::<Vec<_>>();
-    let body = decompile_kotlin_body_with_bindings(method, cf, 0, &parameter_names, None)?;
+    let body = decompile_kotlin_body_in_group(method, cf, 0, &parameter_names, None, context)?;
     let expression = body.trim().strip_prefix("return ")?;
     (!expression.is_empty()
         && !expression.contains('\n')
@@ -2009,9 +2312,9 @@ fn initializer_writes_field(
             };
             match cf.constant_pool.get(index) {
                 Ok(CpEntry::Fieldref(reference)) => {
-                    reference.class_name == owner
-                        && reference.name == field_name
-                        && reference.descriptor == descriptor
+                    reference.class_name.as_ref() == owner
+                        && reference.name.as_ref() == field_name
+                        && reference.descriptor.as_ref() == descriptor
                 }
                 Err(_) => true,
                 _ => false,
@@ -2053,16 +2356,15 @@ fn render_constant_value(
     }
 }
 
-fn recover_field_value(
+fn recover_field_values(
     stmts: &[Expr],
     owner: &str,
-    field_name: &str,
     method_descriptor: &str,
     is_static: bool,
     context: &KotlinGroupContext<'_>,
-) -> Option<String> {
+) -> HashMap<String, String> {
     let mut locals = HashMap::<u16, Expr>::new();
-    let mut recovered = None;
+    let mut recovered = HashMap::new();
 
     for stmt in stmts {
         match stmt {
@@ -2107,23 +2409,28 @@ fn recover_field_value(
                 name,
                 value: Some(value),
                 ..
-            } if target_owner == owner && name == field_name => {
+            } if target_owner == owner => {
                 let mut value = value.as_ref().clone();
                 substitute_initializer_locals(&mut value, &locals, &mut HashSet::new());
-                recovered = Some(value);
+                recovered.insert(name.clone(), value);
             }
             _ => {}
         }
     }
 
-    let mut value = recovered?;
-    replace_suspend_lambda_constructors(&mut value, context);
     let allowed_locals = initializer_parameter_slots(method_descriptor, is_static);
-    if !initializer_expr_is_safe(&value, &allowed_locals) {
-        return None;
-    }
-    let rendered = kt_render_expr(&value);
-    is_complete_kotlin_expression(&rendered).then_some(rendered)
+    recovered
+        .into_iter()
+        .filter_map(|(name, mut value)| {
+            replace_suspend_lambda_constructors(&mut value, context);
+            if !initializer_expr_is_safe(&value, &allowed_locals) {
+                return None;
+            }
+            crate::kotlin::body_writer::resolve_kotlin_expression(&mut value, owner, context);
+            let rendered = kt_render_expr(&value);
+            is_complete_kotlin_expression(&rendered).then_some((name, rendered))
+        })
+        .collect()
 }
 
 fn recover_run_catching_class_probe(
@@ -2157,7 +2464,7 @@ fn recover_run_catching_class_probe(
             CpEntry::Methodref(reference) | CpEntry::InterfaceMethodref(reference) => reference,
             _ => continue,
         };
-        match (reference.class_name.as_str(), reference.name.as_str()) {
+        match (reference.class_name.as_ref(), reference.name.as_ref()) {
             ("kotlin/Result", "constructor-impl") => has_result_constructor = true,
             ("kotlin/Result", "isFailure-impl") => has_result_failure_test = true,
             ("kotlin/ResultKt", "createFailure") => has_create_failure = true,
@@ -2187,7 +2494,7 @@ fn recover_run_catching_class_probe(
         matches!(
             cf.constant_pool.get(index),
             Ok(CpEntry::Fieldref(reference))
-                if reference.class_name == cf.this_class && reference.name == field_name
+                if reference.class_name.as_ref() == cf.this_class && reference.name.as_ref() == field_name
         )
     });
     let [success, fallback] = booleans.as_slice() else {
@@ -2259,7 +2566,7 @@ fn replace_suspend_lambda_constructors(expr: &mut Expr, context: &KotlinGroupCon
                         args: args.clone(),
                         concat_recipe: None,
                         lambda_body: Some(LambdaBootstrap::KotlinLambda {
-                            body,
+                            body: body.into(),
                             capture_count: 3,
                         }),
                     };
@@ -2297,7 +2604,7 @@ fn replace_suspend_lambda_constructors(expr: &mut Expr, context: &KotlinGroupCon
                         args: captures,
                         concat_recipe: None,
                         lambda_body: Some(LambdaBootstrap::KotlinLambda {
-                            body,
+                            body: body.into(),
                             capture_count,
                         }),
                     };
@@ -2313,41 +2620,27 @@ fn replace_suspend_lambda_constructors(expr: &mut Expr, context: &KotlinGroupCon
                     args: captures,
                     concat_recipe: None,
                     lambda_body: Some(LambdaBootstrap::KotlinLambda {
-                        body,
+                        body: body.into(),
                         capture_count,
                     }),
                 };
                 return;
             }
-            if let Some((body, capture_count)) =
-                decompile_kotlin_anonymous_object(class, descriptor, context)
+            if let Some(object) =
+                recover_anonymous_constructor(class_name, descriptor, args, context)
             {
-                if args.len() != capture_count {
-                    return;
-                }
-                let captures = args
-                    .iter()
-                    .cloned()
-                    .map(label_anonymous_outer_this)
-                    .collect();
-                *expr = Expr::InvokeDynamic {
-                    name: "anonymousObject".into(),
-                    descriptor: descriptor.clone(),
-                    bootstrap_index: u16::MAX,
-                    args: captures,
-                    concat_recipe: None,
-                    lambda_body: Some(LambdaBootstrap::KotlinLambda {
-                        body,
-                        capture_count,
-                    }),
-                };
+                *expr = object;
                 return;
             }
         }
     }
 
     match expr {
-        Expr::BinOp(_, left, right) => {
+        Expr::BinOp(_, left, right)
+        | Expr::Coalesce {
+            value: left,
+            fallback: right,
+        } => {
             replace_suspend_lambda_constructors(left, context);
             replace_suspend_lambda_constructors(right, context);
         }
@@ -2432,6 +2725,7 @@ fn replace_suspend_lambda_constructors(expr: &mut Expr, context: &KotlinGroupCon
         | Expr::LocalVar(_)
         | Expr::Null
         | Expr::This(_)
+        | Expr::Name(_)
         | Expr::IInc { .. }
         | Expr::Return(None)
         | Expr::Opaque { .. } => {}
@@ -2479,7 +2773,7 @@ fn decompile_kotlin_anonymous_object(
     if suffix.is_empty() || !suffix.chars().all(|ch| ch.is_ascii_digit()) {
         return None;
     }
-    let metadata = parse_kotlin_metadata(get_kotlin_annotations(class)?)?;
+    let metadata = context.metadata(&class.this_class)?;
     if metadata.kind != MetadataKind::Class {
         return None;
     }
@@ -2551,6 +2845,31 @@ fn decompile_kotlin_anonymous_object(
     Some((source, capture_count))
 }
 
+pub(crate) fn recover_anonymous_constructor(
+    class_name: &str,
+    descriptor: &str,
+    args: &[Expr],
+    context: &KotlinGroupContext<'_>,
+) -> Option<Expr> {
+    let class = context.get(class_name)?;
+    let (body, capture_count) = decompile_kotlin_anonymous_object(class, descriptor, context)?;
+    Some(Expr::InvokeDynamic {
+        name: "anonymousObject".into(),
+        descriptor: descriptor.to_owned(),
+        bootstrap_index: u16::MAX,
+        args: args
+            .iter()
+            .cloned()
+            .map(label_anonymous_outer_this)
+            .collect(),
+        concat_recipe: None,
+        lambda_body: Some(LambdaBootstrap::KotlinLambda {
+            body: body.into(),
+            capture_count,
+        }),
+    })
+}
+
 fn recover_anonymous_super_arguments(
     class: &ClassFile,
     constructor: &crate::classfile::member::Method,
@@ -2568,7 +2887,7 @@ fn recover_anonymous_super_arguments(
         matches!(
             class.constant_pool.get(index),
             Ok(CpEntry::Methodref(reference))
-                if reference.class_name == super_name && reference.name == "<init>"
+                if reference.class_name.as_ref() == super_name && reference.name.as_ref() == "<init>"
         )
     })?;
     let context =
@@ -2618,6 +2937,9 @@ fn source_constructor_arguments<'a>(args: &'a [Expr], descriptor: &str) -> Vec<&
         return args.iter().collect();
     }
     let marker_index = marker_index.unwrap_or_default();
+    if marker_index == 0 {
+        return Vec::new();
+    }
     let Some(mask) = marker_index
         .checked_sub(1)
         .and_then(|index| args.get(index))
@@ -2657,7 +2979,8 @@ fn decompile_computed_on_delegate(
         .min_by_key(|entry| entry.start_pc)
         .map(|entry| kotlin_identifier(&entry.name))
         .unwrap_or_else(|| "current".into());
-    let body = decompile_kotlin_body_with_bindings(method, consumer, 0, &["event".into()], None)?;
+    let body =
+        decompile_kotlin_body_in_group(method, consumer, 0, &["event".into()], None, context)?;
     let setter = "access$setValue$p`(";
     let mut lines = Vec::new();
     let mut returned = false;
@@ -2713,7 +3036,11 @@ fn substitute_initializer_locals(
     }
 
     match expr {
-        Expr::BinOp(_, left, right) => {
+        Expr::BinOp(_, left, right)
+        | Expr::Coalesce {
+            value: left,
+            fallback: right,
+        } => {
             substitute_initializer_locals(left, locals, visiting);
             substitute_initializer_locals(right, locals, visiting);
         }
@@ -2799,6 +3126,7 @@ fn substitute_initializer_locals(
         | Expr::LocalVar(_)
         | Expr::Null
         | Expr::This(_)
+        | Expr::Name(_)
         | Expr::IInc { .. }
         | Expr::Return(None)
         | Expr::Opaque { .. } => {}
@@ -2818,8 +3146,12 @@ fn initializer_expr_is_safe(expr: &Expr, allowed_locals: &HashSet<u16>) -> bool 
             dir: FieldDir::Put, ..
         } => false,
         Expr::LocalVar(local) => allowed_locals.contains(&local.slot) && local.name.is_some(),
-        Expr::Const(_) | Expr::Null | Expr::This(_) => true,
-        Expr::BinOp(_, left, right) => {
+        Expr::Const(_) | Expr::Null | Expr::This(_) | Expr::Name(_) => true,
+        Expr::BinOp(_, left, right)
+        | Expr::Coalesce {
+            value: left,
+            fallback: right,
+        } => {
             initializer_expr_is_safe(left, allowed_locals)
                 && initializer_expr_is_safe(right, allowed_locals)
         }

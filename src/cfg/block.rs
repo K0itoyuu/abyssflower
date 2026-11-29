@@ -3,7 +3,7 @@
 /// All edges are stored as `BlockId` indices into `Cfg::blocks`.
 /// The graph uses index-based representation (no `Rc`/`Box` cycles)
 /// for safety, cache friendliness, and easy serialization.
-use crate::classfile::instruction::Instruction;
+use crate::classfile::instruction::{Instruction, InstructionSlice};
 
 /// Opaque handle to a basic block.  `0` is reserved for the synthetic
 /// *entry* block; `u32::MAX` is reserved for the synthetic *exit* block.
@@ -35,7 +35,7 @@ pub struct BasicBlock {
     pub id: BlockId,
 
     /// Instructions in program order.  Empty for the synthetic entry/exit blocks.
-    pub instructions: Vec<Instruction>,
+    pub instructions: InstructionSlice,
 
     /// Bytecode offset of the first instruction (or 0 for entry/exit).
     pub start_offset: u32,
@@ -55,7 +55,8 @@ pub struct BasicBlock {
 
 impl BasicBlock {
     /// Create a normal (non-synthetic) block with no edges yet.
-    pub fn new(id: BlockId, instructions: Vec<Instruction>) -> Self {
+    pub fn new(id: BlockId, instructions: impl Into<InstructionSlice>) -> Self {
+        let instructions = instructions.into();
         let start_offset = instructions.first().map(|i| i.offset).unwrap_or(0);
         let last = instructions.last();
         let end_offset = last
@@ -77,7 +78,7 @@ impl BasicBlock {
     pub fn synthetic(id: BlockId) -> Self {
         BasicBlock {
             id,
-            instructions: Vec::new(),
+            instructions: InstructionSlice::default(),
             start_offset: 0,
             end_offset: 0,
             preds: Vec::new(),

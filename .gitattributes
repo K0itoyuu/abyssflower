@@ -1,0 +1,6 @@
+# Preserve official Kotlin TestData byte for byte, including on Windows.
+/tests/kotlin_data/codegen/** -text -whitespace
+/tests/kotlin_data/LICENSE.txt -text
+/tests/kotlin_data/NOTICE.txt -text
+/tests/kotlin_data/COPYRIGHT.txt -text
+/tests/kotlin_classes/** binary

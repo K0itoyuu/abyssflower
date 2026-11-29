@@ -1,0 +1,92 @@
+{
+  "measured_on": "2026-11-29",
+  "scope": "Full CLI: process startup, archive decompression, parsing, source recovery, and writing source files",
+  "baseline": {
+    "version": "0.3.1",
+    "git_tag": "v0.3.1",
+    "git_commit": "2dcc6c9907d5704669786dacebc8535a272132a7",
+    "binary_sha256": "4fed8d9bb038bc90632f7086a0f9ea09a188752b575c3e6ee586ec8f63387e58"
+  },
+  "candidate": {
+    "version": "0.4.0-dev",
+    "source_status": "Uncommitted development workspace; package manifest and embedded executable version remain 0.3.1",
+    "binary_sha256": "96dcc35e839370ad6bdc2740dd7bb7e7c5a81ef670b02f83cce75fe0e43ca1c7",
+    "source_files": 44,
+    "source_digest_sha256": "439131a384c735e7d47a845d8bc134e3052e03d2dd4456c95b89d5d04d1da513",
+    "source_digest_format": "SHA-256 of UTF-8 lines: relative POSIX path, NUL, lowercase file SHA-256, LF; sorted by path; src/**/*.rs only"
+  },
+  "environment": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "target": "x86_64-pc-windows-msvc",
+    "rustc": "1.99.0 (b940084d7 2026-09-28)",
+    "llvm": "23.1.1",
+    "logical_cpus": 8,
+    "rayon_threads": 4,
+    "build_command": "cargo build --release --no-default-features --bin abyssflower",
+    "profile": {
+      "opt_level": 3,
+      "lto": "thin",
+      "codegen_units": 1,
+      "strip": true
+    },
+    "identical_cargo_lock": true,
+    "cargo_lock_sha256": "3bee3a02358e985ac6f6fe7eee560c08b74fa99f0d7858f20f830471015471ab"
+  },
+  "workload": {
+    "generator": "tools/benchmark.py",
+    "generator_sha256": "94bb1c04883850c06fbdafd4c153d5975fdc20c2177e6ae8b5f9846575e977de",
+    "source_fixture": "tests/java_classes/fixture/ControlFlowFixture.class",
+    "source_fixture_sha256": "293770f604c632985ea125f00196eb8e6fd042646294d87b7d0f7e1984a180eb",
+    "source_fixture_bytes": 1143,
+    "classes": 2048,
+    "description": "Copies of the Java fixture with distinct valid class names in one compressed JAR",
+    "compression": "ZIP DEFLATE, level 1",
+    "archive_bytes": 1843220,
+    "archive_sha256": "39abae712a70254b9122e28d3be9c164ffa00046630e78780a8aea8ff9e48ed5"
+  },
+  "method": {
+    "warmup_runs_per_revision": 1,
+    "measured_runs_per_revision": 5,
+    "order": "Alternating baseline then candidate, including warmups",
+    "statistic": "Separate medians of elapsed time and peak working set",
+    "elapsed_timer": "Python time.perf_counter_ns",
+    "memory_metric": "Windows GetProcessMemoryInfo PeakWorkingSetSize sampled every 5 ms while the process is running",
+    "limitations": [
+      "A synthetic archive of small Java classes; not a representative sample of every JVM project",
+      "Sampled process working set includes runtime and allocator overhead; it is not live Rust heap",
+      "File-system caching, scheduling, and storage latency affect elapsed time",
+      "The candidate is development source, not a published v0.4.0 tag"
+    ]
+  },
+  "samples": {
+    "v0.3.1": [
+      { "elapsed_ns": 1827147300, "peak_working_set_bytes": 41115648 },
+      { "elapsed_ns": 1835432600, "peak_working_set_bytes": 41693184 },
+      { "elapsed_ns": 1890220300, "peak_working_set_bytes": 40890368 },
+      { "elapsed_ns": 1875097200, "peak_working_set_bytes": 41390080 },
+      { "elapsed_ns": 1933626200, "peak_working_set_bytes": 41619456 }
+    ],
+    "v0.4.0-dev": [
+      { "elapsed_ns": 1417748300, "peak_working_set_bytes": 7110656 },
+      { "elapsed_ns": 1474101200, "peak_working_set_bytes": 7053312 },
+      { "elapsed_ns": 1510173700, "peak_working_set_bytes": 7274496 },
+      { "elapsed_ns": 1495212000, "peak_working_set_bytes": 7413760 },
+      { "elapsed_ns": 1447500400, "peak_working_set_bytes": 6967296 }
+    ]
+  },
+  "medians": {
+    "v0.3.1": { "elapsed_ns": 1875097200, "peak_working_set_bytes": 41390080 },
+    "v0.4.0-dev": { "elapsed_ns": 1474101200, "peak_working_set_bytes": 7110656 }
+  },
+  "reductions_percent": {
+    "elapsed_time": 21.385344717063205,
+    "sampled_peak_working_set": 82.82038594755072
+  },
+  "output_verification": {
+    "source_files_per_run": 2048,
+    "checked_runs_including_warmups": 12,
+    "all_source_file_hashes_identical": true,
+    "source_hash_manifest_sha256": "455d47f66144b24566fb87ecb81ae6e6610f126f8388e3a6196602135bcb56a1",
+    "source_hash_manifest_format": "SHA-256 of UTF-8 lines: relative POSIX path, NUL, lowercase file SHA-256, LF; sorted by path"
+  }
+}

@@ -167,7 +167,7 @@ pub(super) fn emit_branch_prefix(
     kt_emit_stmts(&result.stmts, context, w);
 }
 
-fn is_conditional_branch(opcode: u8) -> bool {
+pub(super) fn is_conditional_branch(opcode: u8) -> bool {
     use crate::classfile::opcodes::opc;
 
     matches!(
@@ -284,14 +284,26 @@ pub(super) fn build_kotlin_condition(
         );
     }
 
-    let top = top_slot
+    let mut top = top_slot
         .map(|s| kt_render_expr_prec(&s.expr, 7))
         .unwrap_or_else(|| "/* ? */".into());
-    let sec = if stack.len() >= 2 {
+    let mut sec = if stack.len() >= 2 {
         kt_render_expr_prec(&stack[stack.len() - 2].expr, 7)
     } else {
         "0".into()
     };
+    if let [.., left, right] = stack {
+        if left.ty == crate::types::java_type::JavaType::CHAR {
+            if let Some(value) = int_constant(&right.expr) {
+                top = render_kotlin_char_literal(value);
+            }
+        }
+        if right.ty == crate::types::java_type::JavaType::CHAR {
+            if let Some(value) = int_constant(&left.expr) {
+                sec = render_kotlin_char_literal(value);
+            }
+        }
+    }
 
     if top_slot.is_some_and(|slot| slot.ty == crate::types::java_type::JavaType::BOOLEAN) {
         return match (branch_op, negated) {
@@ -360,7 +372,7 @@ pub(super) fn render_loop(
                 extract_branch_condition(s.header_block, &s.cond_insns, context, s.cond_negated);
 
             // Detect for-in pattern: while (iter.hasNext() ...)
-            if cond.contains(".hasNext()") {
+            if let Some(iterator) = iterator_receiver(&s, context) {
                 // Render loop body to a buffer to extract iterator.next() assignment
                 let saved_declared = context.declared_slots.borrow().clone();
                 let saved_names = context.declared_local_names.borrow().clone();
@@ -397,29 +409,16 @@ pub(super) fn render_loop(
                     return;
                 }
 
-                // Extract collection from pre-loop: look for "varX = expr.iterator()" pattern
-                let iter_var = cond.split('.').next().unwrap_or("").trim();
-                let collection_name = find_iterator_source(
-                    arena,
-                    s.body,
-                    s.header_block,
-                    &s.cond_insns,
-                    iter_var,
-                    context,
-                );
-                let Some(collection_name) = collection_name else {
-                    w.line(&format!("while ({}) {{", cond));
-                    w.indent();
-                    render_stmt_in_local_scope(arena, s.body, context, w);
-                    w.dedent();
-                    w.line("}");
-                    return;
-                };
-
-                w.line(&format!("for ({} in {}) {{", element_var, collection_name));
+                // Kotlin can iterate an Iterator directly. Reuse the existing
+                // iterator so neither the collection nor iterator() runs twice.
+                w.line(&format!(
+                    "for ({} in {}) {{",
+                    element_var,
+                    kt_render_expr(&iterator)
+                ));
                 w.indent();
                 for line in remaining_lines {
-                    let trimmed = line.trim();
+                    let trimmed = line.trim_end();
                     if !trimmed.is_empty() {
                         w.line(trimmed);
                     }
@@ -430,13 +429,15 @@ pub(super) fn render_loop(
             }
 
             // Detect range for loop: while (i <= N) or while (i < N)
-            if let Some(range_for) = try_detect_range_for(&cond, s.header_block, context) {
+            if let Some(range_for) = try_detect_range_for(&s, context) {
                 w.line(&format!(
                     "for ({} in {}) {{",
                     range_for.var_name, range_for.range_expr
                 ));
                 w.indent();
+                context.induction_slots.borrow_mut().insert(range_for.slot);
                 render_stmt_in_local_scope(arena, s.body, context, w);
+                context.induction_slots.borrow_mut().remove(&range_for.slot);
                 w.dedent();
                 w.line("}");
                 return;
@@ -526,7 +527,7 @@ fn iterator_element_name(loop_stmt: &LoopStmt, context: &RenderContext<'_>) -> O
             context.pool.get(cp_index),
             Ok(crate::classfile::constant_pool::CpEntry::Methodref(member)
                 | crate::classfile::constant_pool::CpEntry::InterfaceMethodref(member))
-                if member.name == "next"
+                if member.name.as_ref() == "next"
         )
     })?;
     let raw_store_index = instructions[next_index + 1..]
@@ -594,7 +595,7 @@ fn iterator_element_escapes_loop(loop_stmt: &LoopStmt, context: &RenderContext<'
             | crate::classfile::constant_pool::CpEntry::InterfaceMethodref(member) => member,
             _ => return None,
         };
-        if member.name != "next" {
+        if member.name.as_ref() != "next" {
             return None;
         }
         ordered[index + 1..]
@@ -604,6 +605,11 @@ fn iterator_element_escapes_loop(loop_stmt: &LoopStmt, context: &RenderContext<'
     let Some((element_slot, store_offset)) = element else {
         return false;
     };
+    let scope = context
+        .local_scopes
+        .iter()
+        .filter(|scope| scope.slot == element_slot && scope.start_pc >= store_offset)
+        .min_by_key(|scope| scope.start_pc);
 
     context
         .block_instructions
@@ -612,6 +618,7 @@ fn iterator_element_escapes_loop(loop_stmt: &LoopStmt, context: &RenderContext<'
             !body.contains(block)
                 && instructions.iter().any(|instruction| {
                     instruction.offset > store_offset
+                        && scope.is_none_or(|scope| instruction.offset < scope.end_pc)
                         && local_load_slot(instruction) == Some(element_slot)
                 })
         })
@@ -666,206 +673,148 @@ fn emit_loop_entry_local_initializers(
 }
 
 pub(super) struct RangeForInfo {
+    slot: u16,
     var_name: String,
     range_expr: String,
 }
 
-/// Try to find the collection expression for an iterator variable.
-/// Looks at the pre-loop block for "iter_var = collection.iterator()" pattern.
-pub(super) fn find_iterator_source(
-    _arena: &StmtArena,
-    _body: StmtId,
-    header_block: crate::cfg::BlockId,
-    cond_insns: &[crate::classfile::instruction::Instruction],
-    iter_var: &str,
-    context: &RenderContext<'_>,
-) -> Option<String> {
-    // Prefer the iterator value reaching this exact loop header. A method can
-    // contain several lowered for-loops, so a method-wide search for the first
-    // hasNext()/iterator() pair associates later loops with the wrong source.
-    let iterator_slot = cond_insns
-        .iter()
-        .enumerate()
-        .find_map(|(index, instruction)| {
-            let crate::classfile::instruction::InsnKind::Invoke {
-                index: cp_index, ..
-            } = instruction.kind
-            else {
-                return None;
-            };
-            let member = match context.pool.get(cp_index).ok()? {
-                crate::classfile::constant_pool::CpEntry::Methodref(member)
-                | crate::classfile::constant_pool::CpEntry::InterfaceMethodref(member) => member,
-                _ => return None,
-            };
-            (member.name == "hasNext")
-                .then(|| cond_insns[..index].iter().rev().find_map(local_load_slot))?
-        });
-    if let Some(iterator_slot) = iterator_slot {
-        if let Some(Expr::Invoke {
-            name,
-            object: Some(collection),
-            ..
-        }) = context
-            .block_entry(header_block)
-            .local_values
-            .get(&iterator_slot)
-        {
-            if name == "iterator" {
-                let cleaned = kt_render_expr(collection).replace(" as Iterable", "");
-                if cleaned != iter_var && !cleaned.is_empty() {
-                    return Some(cleaned);
-                }
-            }
-        }
+fn iterator_receiver(loop_stmt: &LoopStmt, context: &RenderContext<'_>) -> Option<Expr> {
+    let (branch, prefix) = loop_stmt.cond_insns.split_last()?;
+    if !matches!(
+        (branch.opcode, loop_stmt.cond_negated),
+        (opc::ifeq, true) | (opc::ifne, false)
+    ) {
+        return None;
     }
-
-    // Find the "iterator()" call in the pre-loop instructions
-    // by simulating the entire pre-loop area
-    let insns = &context.code.instructions;
-    let pool = context.pool;
-
-    // Find the loop header (hasNext call position)
-    let header_offset = cond_insns
-        .first()
-        .map(|instruction| instruction.offset)
-        .or_else(|| {
-            context
-                .block_instructions
-                .get(&header_block)?
-                .first()
-                .map(|i| i.offset)
-        })?;
-    let has_next_pos = insns.iter().position(|i| {
-        if i.offset < header_offset {
-            return false;
-        }
-        if let crate::classfile::instruction::InsnKind::Invoke { index, .. } = &i.kind {
-            if let Ok(
-                crate::classfile::constant_pool::CpEntry::Methodref(mr)
-                | crate::classfile::constant_pool::CpEntry::InterfaceMethodref(mr),
-            ) = pool.get(*index)
-            {
-                return mr.name == "hasNext";
-            }
-        }
-        false
-    })?;
-
-    // Find the "iterator()" call before hasNext
-    let iter_pos = insns[..has_next_pos].iter().rposition(|i| {
-        if let crate::classfile::instruction::InsnKind::Invoke { index, .. } = &i.kind {
-            if let Ok(
-                crate::classfile::constant_pool::CpEntry::Methodref(mr)
-                | crate::classfile::constant_pool::CpEntry::InterfaceMethodref(mr),
-            ) = pool.get(*index)
-            {
-                return mr.name == "iterator";
-            }
-        }
-        false
-    })?;
-
-    // Simulate the instructions up to (but not including) the iterator() call
-    // to get the collection expression on the stack
-    let pre_iter = &insns[..iter_pos];
-    let result = context.simulate(pre_iter, vec![]);
-    if let Some(top) = result.stack_out.last() {
-        let expr_str = kt_render_expr(&top.expr);
-        // Clean up: remove "as Iterable" casts that are noise
-        let cleaned = expr_str.replace(" as Iterable", "");
-        if cleaned != iter_var && !cleaned.is_empty() {
-            return Some(cleaned);
-        }
-    }
-    None
+    let state = context.block_entry(loop_stmt.header_block);
+    let result = context.simulate_state(prefix, &state);
+    let Expr::Invoke {
+        name,
+        descriptor,
+        object: Some(receiver),
+        ..
+    } = &result.stack_out.last()?.expr
+    else {
+        return None;
+    };
+    (name == "hasNext" && descriptor == "()Z").then(|| receiver.as_ref().clone())
 }
 
-/// Detect range for loop: while (i < N) or while (i <= N) patterns
-/// Generated by: for (i in start..end) or for (i in start until end)
+/// Recover a counted loop from its preheader value, comparison, and latch.
 pub(super) fn try_detect_range_for(
-    cond: &str,
-    header_block: crate::cfg::BlockId,
+    loop_stmt: &LoopStmt,
     context: &RenderContext<'_>,
 ) -> Option<RangeForInfo> {
-    // Pattern: "varName <= N" (for `in start..end`)
-    // or "varName < N" (for `in start until end`)
-    // The variable must have been initialized just before the loop
+    let (branch, prefix) = loop_stmt.cond_insns.split_last()?;
+    let inclusive = match (branch.opcode, loop_stmt.cond_negated) {
+        (opc::if_icmpgt, true) | (opc::if_icmple, false) => true,
+        (opc::if_icmpge, true) | (opc::if_icmplt, false) => false,
+        _ => return None,
+    };
+    let state = context.block_entry(loop_stmt.header_block);
+    let comparison = context.simulate_state(prefix, &state);
+    let [.., counter, bound] = comparison.stack_out.as_slice() else {
+        return None;
+    };
+    let Expr::LocalVar(counter) = &counter.expr else {
+        return None;
+    };
+    let limit = int_constant(&bound.expr)?;
+    if inclusive && limit == i32::MAX {
+        return None;
+    }
 
-    // Try to match "var >= N" which is the negated form of "var < N"
-    // (branch taken when condition is FALSE, i.e., loop continues while var < N)
-    let captures = parse_range_condition(cond)?;
-    let header_offset = context
-        .block_instructions
-        .get(&header_block)?
-        .first()?
-        .offset;
-    context
-        .lvt
+    let body = loop_stmt
+        .body_blocks
         .iter()
-        .any(|entry| {
-            entry.descriptor == "I"
-                && kotlin_identifier(&entry.name) == captures.var_name
-                && u32::from(entry.start_pc) <= header_offset
-                && header_offset < u32::from(entry.start_pc) + u32::from(entry.length)
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    let back_edges = context
+        .block_successors
+        .iter()
+        .filter(|(block, successors)| {
+            body.contains(block) && successors.contains(&loop_stmt.header_block)
         })
-        .then_some(captures)
-}
-
-/// Parse range-style condition for Kotlin for-in detection.
-/// Handles both the correct polarity (from the fixed negated flag) and the
-/// legacy inverted forms as a fallback.
-///
-/// "i < 11"  → for (i in 1..10)
-/// "i <= 10" → for (i in 1..10)
-/// "i < N"   → for (i in 1 until N) [open upper end]
-pub(super) fn parse_range_condition(cond: &str) -> Option<RangeForInfo> {
-    let parts: Vec<&str> = cond.split_whitespace().collect();
-    if parts.len() != 3 {
+        .map(|(block, _)| *block)
+        .collect::<Vec<_>>();
+    let [latch] = back_edges.as_slice() else {
+        return None;
+    };
+    let updates = loop_stmt
+        .body_blocks
+        .iter()
+        .flat_map(|block| {
+            context
+                .block_instructions
+                .get(block)
+                .into_iter()
+                .flatten()
+                .map(move |instruction| (*block, instruction))
+        })
+        .filter(|(_, instruction)| {
+            local_store_slot(instruction) == Some(counter.slot)
+                || matches!(instruction.kind, InsnKind::Iinc { index, .. } if index == counter.slot)
+        })
+        .collect::<Vec<_>>();
+    let [(update_block, update)] = updates.as_slice() else {
+        return None;
+    };
+    if update_block != latch || !matches!(update.kind, InsnKind::Iinc { const_: 1, .. }) {
         return None;
     }
-    let var_name = parts[0];
-    let op = parts[1];
-    let limit_str = parts[2];
-
-    if var_name.contains('.') || var_name.contains('[') {
+    let scope = context.lvt.iter().find(|entry| {
+        entry.slot == counter.slot
+            && u32::from(entry.start_pc) <= branch.offset
+            && branch.offset < u32::from(entry.start_pc) + u32::from(entry.length)
+    })?;
+    if context
+        .block_instructions
+        .iter()
+        .any(|(block, instructions)| {
+            !body.contains(block)
+                && instructions.iter().any(|instruction| {
+                    instruction.offset > branch.offset
+                        && instruction.offset < u32::from(scope.start_pc) + u32::from(scope.length)
+                        && local_load_slot(instruction) == Some(counter.slot)
+                })
+        })
+    {
         return None;
     }
 
-    if let Ok(limit) = limit_str.parse::<i64>() {
-        match op {
-            // Correct-polarity forms (after the negated-flag fix)
-            "<" => {
-                // while (i < limit): body runs for i ∈ [start, limit-1] → `1..limit-1`
-                return Some(RangeForInfo {
-                    var_name: var_name.to_string(),
-                    range_expr: format!("1..{}", limit - 1),
-                });
-            }
-            "<=" => {
-                // while (i <= limit): body runs for i ∈ [start, limit] → `1..limit`
-                return Some(RangeForInfo {
-                    var_name: var_name.to_string(),
-                    range_expr: format!("1..{}", limit),
-                });
-            }
-            // Legacy inverted forms (kept as fallback)
-            ">=" => {
-                return Some(RangeForInfo {
-                    var_name: var_name.to_string(),
-                    range_expr: format!("1..{}", limit - 1),
-                });
-            }
-            ">" => {
-                return Some(RangeForInfo {
-                    var_name: var_name.to_string(),
-                    range_expr: format!("1..{}", limit),
-                });
-            }
-            _ => {}
-        }
-    }
-    None
+    let initial_values = context
+        .block_successors
+        .iter()
+        .filter(|(block, successors)| {
+            !body.contains(block) && successors.contains(&loop_stmt.header_block)
+        })
+        .filter_map(|(block, _)| {
+            let entry = context.block_entry(*block);
+            let result = context.simulate_state(context.block_instructions.get(block)?, &entry);
+            result
+                .locals
+                .iter()
+                .rev()
+                .find(|(slot, _, _)| *slot == counter.slot)
+                .map(|(_, value, _)| value)
+                .or_else(|| entry.local_values.get(&counter.slot))
+                .and_then(int_constant)
+        })
+        .collect::<Vec<_>>();
+    let [start] = initial_values.as_slice() else {
+        return None;
+    };
+    Some(RangeForInfo {
+        slot: counter.slot,
+        var_name: kotlin_identifier(&scope.name),
+        range_expr: if inclusive {
+            format!("{start}..{limit}")
+        } else if let Some(end) = limit.checked_sub(1) {
+            format!("{start}..{end}")
+        } else {
+            format!("{start} until {limit}")
+        },
+    })
 }
 
 /// Render switch as Kotlin `when` expression.
@@ -916,7 +865,7 @@ pub(super) fn render_when(
 
     // ── Detect Kotlin enum when: WhenMappings.$EnumSwitchMapping$N[expr.ordinal()]
     if let Some(expr) = raw_expr {
-        if let Some((subject, enum_map)) = detect_kotlin_enum_when(expr, context.class) {
+        if let Some((subject, enum_map)) = detect_kotlin_enum_when(expr, context) {
             w.line(&format!("when ({}) {{", subject));
             w.indent();
             for arm in &s.arms {
@@ -1051,42 +1000,30 @@ fn condition_contains_suspend_call(
 /// Returns (subject_expression_str, case_value → enum_name map)
 pub(super) fn detect_kotlin_enum_when(
     expr: &Expr,
-    cf: &ClassFile,
+    context: &RenderContext<'_>,
 ) -> Option<(String, std::collections::HashMap<i32, String>)> {
-    if let Expr::ArrayLoad { array, index, .. } = expr {
-        // Check array is a $EnumSwitchMapping field
-        let is_when_mapping = match array.as_ref() {
-            Expr::Field { name, .. } => name.contains("$EnumSwitchMapping"),
-            _ => false,
-        };
-        if !is_when_mapping {
-            return None;
-        }
-
-        // Check index is subject.ordinal()
-        if let Expr::Invoke {
-            name,
-            object: Some(obj),
-            ..
-        } = index.as_ref()
-        {
-            if name == "ordinal" {
-                let subject_str = kt_render_expr(obj);
-                // Build enum constant name mapping:
-                // case 1 = first enum field, case 2 = second, etc.
-                let mut map = std::collections::HashMap::new();
-                let mut case_idx = 1i32;
-                for f in &cf.fields {
-                    if f.is_enum() {
-                        map.insert(case_idx, f.name.clone());
-                        case_idx += 1;
-                    }
-                }
-                return Some((subject_str, map));
-            }
-        }
-    }
-    None
+    let Expr::ArrayLoad { array, index, .. } = expr else {
+        return None;
+    };
+    let Expr::Field {
+        owner,
+        name,
+        object: None,
+        ..
+    } = array.as_ref()
+    else {
+        return None;
+    };
+    let mapping = context.group.enum_mapping(owner, name)?;
+    let Expr::Invoke {
+        name,
+        object: Some(subject),
+        ..
+    } = index.as_ref()
+    else {
+        return None;
+    };
+    (name == "ordinal").then(|| (kt_render_expr(subject), mapping.clone()))
 }
 
 /// Detect string when pattern: subject.hashCode()
@@ -1124,7 +1061,7 @@ pub(super) fn build_string_hash_map(
     for entry in pool.entries() {
         if let CpEntry::String(s) = entry {
             let h = java_string_hashcode(s);
-            map.entry(h).or_default().push(s.clone());
+            map.entry(h).or_default().push(s.to_string());
         }
     }
     map

@@ -1,3 +1,4 @@
+mod archive;
 pub mod cfg;
 pub mod classfile;
 pub mod codegen;

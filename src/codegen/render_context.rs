@@ -4,7 +4,7 @@ use crate::cfg::{BlockId, Cfg, ENTRY_BLOCK, EXIT_BLOCK};
 use crate::classfile::attribute::Attribute;
 use crate::classfile::attribute::CodeAttribute;
 use crate::classfile::constant_pool::{ConstantPool, CpEntry};
-use crate::classfile::instruction::Instruction;
+use crate::classfile::instruction::{Instruction, InstructionSlice};
 use crate::classfile::ClassFile;
 use crate::codegen::stmt_writer::{lvt_entries, LvtEntry};
 use crate::ir::stack_sim::{
@@ -15,8 +15,11 @@ use crate::ir::{BinOp, ConstExpr, ConstValue, Expr, LocalVarExpr, TernaryConditi
 use crate::types::descriptor::{parse_field_descriptor, MethodDescriptor};
 use crate::types::java_type::JavaType;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 pub struct RenderContext<'a> {
     pub code: &'a CodeAttribute,
@@ -30,10 +33,11 @@ pub struct RenderContext<'a> {
     pub local_types: Vec<(u16, JavaType, Option<String>)>,
     pub return_type: Option<JavaType>,
     pub concat_recipes: HashMap<u16, String>,
-    pub lambda_bootstrap: HashMap<u16, LambdaBootstrap>,
+    pub lambda_bootstrap: Arc<HashMap<u16, LambdaBootstrap>>,
+    pub stack_temporaries: HashMap<u32, LocalVarExpr>,
     pub is_coroutine_state_machine: bool,
     pub block_entries: HashMap<BlockId, BlockEntryState>,
-    pub block_instructions: HashMap<BlockId, Vec<Instruction>>,
+    pub block_instructions: HashMap<BlockId, InstructionSlice>,
     pub block_successors: HashMap<BlockId, Vec<BlockId>>,
     pub value_producing_loops: Vec<ValueProducingLoop>,
     pub hoisted_locals: Vec<(u16, JavaType, String)>,
@@ -41,6 +45,7 @@ pub struct RenderContext<'a> {
     pub declared_slots: RefCell<HashSet<u16>>,
     pub declared_local_names: RefCell<HashMap<u16, String>>,
     pub local_assignment_counts: HashMap<u16, usize>,
+    dominators: OnceLock<crate::cfg::DomTree>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +61,7 @@ pub struct ValueProducingLoop {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlockEntryState {
     pub stack: Vec<SlotInfo>,
     pub local_types: Vec<(u16, JavaType, Option<String>)>,
@@ -71,7 +76,7 @@ impl<'a> RenderContext<'a> {
             .iter()
             .map(|entry| (entry.slot, entry.name.clone()))
             .collect();
-        let local_scopes = lvt
+        let mut local_scopes = lvt
             .iter()
             .map(|entry| LocalScope {
                 slot: entry.slot,
@@ -79,7 +84,43 @@ impl<'a> RenderContext<'a> {
                 start_pc: u32::from(entry.start_pc),
                 end_pc: u32::from(entry.start_pc) + u32::from(entry.length),
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // Inline expansions can start a debug scope after its initializer.
+        // Include the preceding store only within the same straight-line path
+        // and without taking the slot from an earlier source binding.
+        for scope in &mut local_scopes {
+            let Some((index, store)) =
+                code.instructions
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, instruction)| {
+                        instruction.offset < scope.start_pc
+                            && instruction_local_store_slot(instruction) == Some(scope.slot)
+                    })
+            else {
+                continue;
+            };
+            let start = store.offset + store.kind.encoded_length(store.opcode, store.offset) as u32;
+            let crosses_control_flow = code.instructions[index + 1..]
+                .iter()
+                .take_while(|instruction| instruction.offset < scope.start_pc)
+                .any(|instruction| {
+                    !instruction.can_fall_through()
+                        || !instruction
+                            .kind
+                            .branch_targets(instruction.offset, instruction.opcode)
+                            .is_empty()
+                });
+            let overlaps_previous_binding = lvt.iter().any(|entry| {
+                entry.slot == scope.slot
+                    && u32::from(entry.start_pc) < scope.start_pc
+                    && u32::from(entry.start_pc) + u32::from(entry.length) > start
+            });
+            if !crosses_control_flow && !overlaps_previous_binding {
+                scope.start_pc = start;
+            }
+        }
         let local_types = lvt
             .iter()
             .filter_map(|entry| {
@@ -100,7 +141,8 @@ impl<'a> RenderContext<'a> {
             local_types,
             return_type: None,
             concat_recipes: concat_recipes(class),
-            lambda_bootstrap: HashMap::new(),
+            lambda_bootstrap: Arc::default(),
+            stack_temporaries: HashMap::new(),
             is_coroutine_state_machine: detects_coroutine_state_machine(code, class),
             block_entries: HashMap::new(),
             block_instructions: HashMap::new(),
@@ -119,6 +161,7 @@ impl<'a> RenderContext<'a> {
                 HashMap::from([(0, "this".into())])
             }),
             local_assignment_counts: count_local_assignments(code),
+            dominators: OnceLock::new(),
         }
     }
 
@@ -232,7 +275,15 @@ impl<'a> RenderContext<'a> {
         mut self,
         lambda_bootstrap: &HashMap<u16, LambdaBootstrap>,
     ) -> Self {
-        self.lambda_bootstrap.clone_from(lambda_bootstrap);
+        self.lambda_bootstrap = Arc::new(lambda_bootstrap.clone());
+        self
+    }
+
+    pub fn with_shared_lambda_bootstrap(
+        mut self,
+        lambda_bootstrap: Arc<HashMap<u16, LambdaBootstrap>>,
+    ) -> Self {
+        self.lambda_bootstrap = lambda_bootstrap;
         self
     }
 
@@ -241,10 +292,47 @@ impl<'a> RenderContext<'a> {
         self
     }
 
+    /// A null check consumes one copy of a duplicated value and leaves the
+    /// other on the successor stack. Name nontrivial values at the dup so
+    /// condition and body share the same evaluation.
+    pub fn with_stack_temporaries(mut self) -> Self {
+        self.stack_temporaries = self
+            .code
+            .instructions
+            .windows(2)
+            .filter(|pair| {
+                pair[0].opcode == crate::classfile::opcodes::opc::dup
+                    && matches!(
+                        pair[1].opcode,
+                        crate::classfile::opcodes::opc::ifnull
+                            | crate::classfile::opcodes::opc::ifnonnull
+                    )
+            })
+            .enumerate()
+            .map(|(index, pair)| {
+                (
+                    pair[0].offset,
+                    LocalVarExpr {
+                        slot: self.code.max_locals + index as u16,
+                        ty: JavaType::UNKNOWN,
+                        name: Some(format!("__abyss_stack_{}", pair[0].offset)),
+                    },
+                )
+            })
+            .collect();
+        self
+    }
+
     /// Compute verifier-style entry states for every basic block. This is
     /// deliberately expression-aware: identical predecessor values survive a
     /// merge, while conflicting values become an explicit phi placeholder.
     pub fn with_cfg_dataflow(mut self, cfg: &Cfg) -> Self {
+        self = self.with_cfg_entries(cfg);
+        self.with_cfg_bindings(cfg)
+    }
+
+    /// Expression recovery needs verifier states, but no lexical declarations.
+    pub fn with_cfg_entries(mut self, cfg: &Cfg) -> Self {
         self.block_entries = self.compute_block_entries(cfg);
         self.block_instructions = cfg
             .real_blocks()
@@ -254,39 +342,69 @@ impl<'a> RenderContext<'a> {
             .real_blocks()
             .map(|block| (block.id, block.succs.clone()))
             .collect();
-        self.value_producing_loops = self.find_value_producing_iterator_loops(cfg);
-        self.hoisted_locals = self.find_non_dominating_locals(cfg);
-        self.hoisted_locals.retain(|(slot, _, _)| {
-            !self.value_producing_loops.iter().any(|value_loop| {
+        self
+    }
+
+    pub fn dominators(&self, cfg: &Cfg) -> &crate::cfg::DomTree {
+        self.dominators
+            .get_or_init(|| crate::cfg::DomTree::compute(cfg))
+    }
+
+    pub fn with_cfg_bindings(mut self, cfg: &Cfg) -> Self {
+        let dom = self.dominators(cfg);
+        let natural_loops = crate::cfg::find_natural_loops(cfg, dom);
+        let value_producing_loops = self.find_value_producing_iterator_loops(cfg, &natural_loops);
+        let hoisted_locals = self.find_non_dominating_locals(cfg, dom, &natural_loops);
+        self.value_producing_loops = value_producing_loops;
+        self.hoisted_locals = hoisted_locals;
+        let loop_bindings = self
+            .value_producing_loops
+            .iter()
+            .map(|value_loop| {
                 let body = value_loop
                     .body_blocks
                     .iter()
                     .copied()
                     .collect::<HashSet<_>>();
-                let defined_in_body = value_loop.body_blocks.iter().any(|block| {
-                    cfg.block(*block)
-                        .instructions
-                        .iter()
-                        .any(|instruction| instruction_local_store_slot(instruction) == Some(*slot))
-                });
-                let loaded_outside = cfg.real_blocks().any(|block| {
-                    !body.contains(&block.id)
-                        && block.instructions.iter().any(|instruction| {
-                            instruction_local_load_slot(instruction) == Some(*slot)
-                        })
-                });
-                *slot == value_loop.iterator_slot
-                    || *slot == value_loop.element_slot
-                    || (defined_in_body && !loaded_outside)
+                let stores = value_loop
+                    .body_blocks
+                    .iter()
+                    .flat_map(|block| cfg.block(*block).instructions.iter())
+                    .filter_map(instruction_local_store_slot)
+                    .collect::<HashSet<_>>();
+                let outside_loads = cfg
+                    .real_blocks()
+                    .filter(|block| !body.contains(&block.id))
+                    .flat_map(|block| block.instructions.iter())
+                    .filter_map(instruction_local_load_slot)
+                    .collect::<HashSet<_>>();
+                (
+                    value_loop.iterator_slot,
+                    value_loop.element_slot,
+                    stores,
+                    outside_loads,
+                )
             })
+            .collect::<Vec<_>>();
+        self.hoisted_locals.retain(|(slot, _, _)| {
+            !loop_bindings
+                .iter()
+                .any(|(iterator, element, stores, outside_loads)| {
+                    slot == iterator
+                        || slot == element
+                        || (stores.contains(slot) && !outside_loads.contains(slot))
+                })
         });
         self
     }
 
-    fn find_value_producing_iterator_loops(&self, cfg: &Cfg) -> Vec<ValueProducingLoop> {
-        let dom = crate::cfg::DomTree::compute(cfg);
+    fn find_value_producing_iterator_loops(
+        &self,
+        cfg: &Cfg,
+        natural_loops: &[crate::cfg::NaturalLoop],
+    ) -> Vec<ValueProducingLoop> {
         let mut result = Vec::new();
-        for natural_loop in crate::cfg::find_natural_loops(cfg, &dom) {
+        for natural_loop in natural_loops {
             let header = cfg.block(natural_loop.header);
             let iterator_slot =
                 header
@@ -399,7 +517,7 @@ impl<'a> RenderContext<'a> {
                         return None;
                     };
                     match self.pool.get(index).ok()? {
-                        CpEntry::Class(name) => Some(JavaType::object(name)),
+                        CpEntry::Class(name) => Some(JavaType::object(name.as_ref())),
                         _ => None,
                     }
                 })
@@ -435,18 +553,51 @@ impl<'a> RenderContext<'a> {
         result
     }
 
-    fn find_non_dominating_locals(&self, cfg: &Cfg) -> Vec<(u16, JavaType, String)> {
-        let dom = crate::cfg::DomTree::compute(cfg);
-        let natural_loops = crate::cfg::find_natural_loops(cfg, &dom);
-        let mut stores = HashMap::<u16, Vec<(BlockId, usize)>>::new();
-        let mut loads = HashMap::<u16, Vec<(BlockId, usize)>>::new();
+    fn find_non_dominating_locals(
+        &self,
+        cfg: &Cfg,
+        dom: &crate::cfg::DomTree,
+        natural_loops: &[crate::cfg::NaturalLoop],
+    ) -> Vec<(u16, JavaType, String)> {
+        let loop_bodies = natural_loops
+            .iter()
+            .map(|natural_loop| {
+                crate::cfg::dominators::source_loop_body(cfg, dom, natural_loop)
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut stores = HashMap::<(u16, String), Vec<(BlockId, usize)>>::new();
+        let mut loads = HashMap::<(u16, String), Vec<(BlockId, usize)>>::new();
+        let binding = |slot, offset| {
+            let name = self
+                .local_scopes
+                .iter()
+                .find(|scope| {
+                    scope.slot == slot && scope.start_pc <= offset && offset < scope.end_pc
+                })
+                .map(|scope| scope.name.clone())
+                .unwrap_or_else(|| format!("var{slot}"));
+            (slot, name)
+        };
         for block in cfg.real_blocks() {
             for (index, instruction) in block.instructions.iter().enumerate() {
                 if let Some(slot) = instruction_local_store_slot(instruction) {
-                    stores.entry(slot).or_default().push((block.id, index));
+                    let offset = instruction.offset
+                        + instruction
+                            .kind
+                            .encoded_length(instruction.opcode, instruction.offset)
+                            as u32;
+                    stores
+                        .entry(binding(slot, offset))
+                        .or_default()
+                        .push((block.id, index));
                 }
                 if let Some(slot) = instruction_local_load_slot(instruction) {
-                    loads.entry(slot).or_default().push((block.id, index));
+                    loads
+                        .entry(binding(slot, instruction.offset))
+                        .or_default()
+                        .push((block.id, index));
                 }
             }
         }
@@ -457,27 +608,29 @@ impl<'a> RenderContext<'a> {
         // the declaration analysis does not incorrectly confine them to a
         // reconstructed loop body.
         for (&block, state) in &self.block_entries {
-            let mut referenced = HashSet::new();
-            for value in state
-                .stack
-                .iter()
-                .map(|slot| &slot.expr)
-                .chain(state.local_values.values())
-            {
-                collect_local_slots(value, &mut referenced);
-            }
-            for slot in referenced {
-                loads.entry(slot).or_default().push((block, 0));
+            for value in &state.stack {
+                value.expr.visit(&mut |expression| {
+                    if let Expr::LocalVar(local) = expression {
+                        let name = local
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("var{}", local.slot));
+                        loads
+                            .entry((local.slot, name))
+                            .or_default()
+                            .push((block, 0));
+                    }
+                });
             }
         }
 
-        let declared = self.declared_slots.borrow();
+        let declared = self.declared_local_names.borrow();
         let mut result = Vec::new();
-        for (slot, uses) in loads {
-            if declared.contains(&slot) {
+        for ((slot, name), uses) in loads {
+            if declared.get(&slot) == Some(&name) {
                 continue;
             }
-            let Some(definitions) = stores.get(&slot) else {
+            let Some(definitions) = stores.get(&(slot, name.clone())) else {
                 continue;
             };
             let has_dominating_definition =
@@ -495,8 +648,7 @@ impl<'a> RenderContext<'a> {
             // cannot reference a variable declared lexically inside the loop after
             // the loop.  Hoist slots whose definitions are all inside one natural
             // loop and which have at least one use outside it.
-            let crosses_loop_scope = natural_loops.iter().any(|natural_loop| {
-                let body = natural_loop.body.iter().copied().collect::<HashSet<_>>();
+            let crosses_loop_scope = loop_bodies.iter().any(|body| {
                 definitions
                     .iter()
                     .all(|(definition, _)| body.contains(definition))
@@ -506,30 +658,30 @@ impl<'a> RenderContext<'a> {
                 continue;
             }
             let Some(ty) = self
-                .block_entries
-                .values()
-                .flat_map(|state| state.local_types.iter())
-                .find(|(candidate, ty, _)| *candidate == slot && *ty != JavaType::UNKNOWN)
-                .map(|(_, ty, _)| ty.clone())
+                .lvt
+                .iter()
+                .find(|entry| entry.slot == slot && entry.name == name)
+                .and_then(|entry| {
+                    parse_field_descriptor(&entry.descriptor)
+                        .ok()
+                        .map(|(ty, _)| ty)
+                })
                 .or_else(|| {
-                    self.local_types
-                        .iter()
-                        .find(|(candidate, ty, _)| *candidate == slot && *ty != JavaType::UNKNOWN)
-                        .map(|(_, ty, _)| ty.clone())
+                    let (block, index) = definitions[0];
+                    let state = self.block_entry(block);
+                    self.simulate_state(&cfg.block(block).instructions[..=index], &state)
+                        .locals
+                        .into_iter()
+                        .rev()
+                        .find(|(candidate, _, _)| *candidate == slot)
+                        .map(|(_, _, ty)| ty)
                 })
             else {
                 continue;
             };
-            let name = self
-                .local_scopes
-                .iter()
-                .filter(|scope| scope.slot == slot)
-                .min_by_key(|scope| scope.start_pc)
-                .map(|scope| scope.name.clone())
-                .unwrap_or_else(|| format!("var{slot}"));
             result.push((slot, ty, name));
         }
-        result.sort_by_key(|(slot, _, _)| *slot);
+        result.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.2.cmp(&right.2)));
         result
     }
 
@@ -554,6 +706,7 @@ impl<'a> RenderContext<'a> {
             return_type: self.return_type.as_ref(),
             concat_recipes: &self.concat_recipes,
             lambda_bootstrap: &self.lambda_bootstrap,
+            stack_temporaries: &self.stack_temporaries,
         }
     }
 
@@ -580,6 +733,7 @@ impl<'a> RenderContext<'a> {
             return_type: self.return_type.as_ref(),
             concat_recipes: &self.concat_recipes,
             lambda_bootstrap: &self.lambda_bootstrap,
+            stack_temporaries: &self.stack_temporaries,
         };
         simulate_block_with_context(instructions, self.pool, state.stack.clone(), &simulation)
     }
@@ -589,8 +743,10 @@ impl<'a> RenderContext<'a> {
         use std::collections::VecDeque;
 
         let mut entries = HashMap::new();
-        let mut incoming_states = HashMap::<(BlockId, BlockId), BlockEntryState>::new();
+        let mut incoming_states =
+            HashMap::<BlockId, BTreeMap<BlockId, Arc<BlockEntryState>>>::new();
         let mut queue = VecDeque::new();
+        let mut queued = vec![false; cfg.len()];
         for &first in &cfg.entry().succs {
             entries.insert(
                 first,
@@ -600,13 +756,18 @@ impl<'a> RenderContext<'a> {
                     local_values: HashMap::new(),
                 },
             );
-            incoming_states.insert((first, ENTRY_BLOCK), entries[&first].clone());
+            incoming_states
+                .entry(first)
+                .or_default()
+                .insert(ENTRY_BLOCK, Arc::new(entries[&first].clone()));
             queue.push_back(first);
+            queued[cfg.block_index(first)] = true;
         }
 
         let mut iterations = 0usize;
         let limit = cfg.len().saturating_mul(32).max(32);
         while let Some(block_id) = queue.pop_front() {
+            queued[cfg.block_index(block_id)] = false;
             if block_id == ENTRY_BLOCK || block_id == EXIT_BLOCK || iterations >= limit {
                 continue;
             }
@@ -656,11 +817,11 @@ impl<'a> RenderContext<'a> {
                     exit_locals.push((slot, ty, name));
                 }
             }
-            let normal = BlockEntryState {
+            let normal = Arc::new(BlockEntryState {
                 stack: normal_stack,
-                local_types: exit_locals.clone(),
-                local_values: exit_values.clone(),
-            };
+                local_types: exit_locals,
+                local_values: exit_values,
+            });
             for &succ in &block.succs {
                 if succ != EXIT_BLOCK
                     && merge_entry(
@@ -672,6 +833,7 @@ impl<'a> RenderContext<'a> {
                         cfg,
                         self,
                     )
+                    && !std::mem::replace(&mut queued[cfg.block_index(succ)], true)
                 {
                     queue.push_back(succ);
                 }
@@ -684,7 +846,7 @@ impl<'a> RenderContext<'a> {
                     .and_then(|range| range.catch_type.as_deref())
                     .unwrap_or("java/lang/Throwable");
                 let ty = JavaType::object(catch_type);
-                let exceptional = BlockEntryState {
+                let exceptional = Arc::new(BlockEntryState {
                     stack: vec![SlotInfo {
                         expr: Expr::LocalVar(LocalVarExpr {
                             slot: u16::MAX,
@@ -693,9 +855,9 @@ impl<'a> RenderContext<'a> {
                         }),
                         ty,
                     }],
-                    local_types: exit_locals.clone(),
-                    local_values: exit_values.clone(),
-                };
+                    local_types: normal.local_types.clone(),
+                    local_values: normal.local_values.clone(),
+                });
                 if merge_entry(
                     &mut entries,
                     &mut incoming_states,
@@ -704,7 +866,8 @@ impl<'a> RenderContext<'a> {
                     &exceptional,
                     cfg,
                     self,
-                ) {
+                ) && !std::mem::replace(&mut queued[cfg.block_index(handler)], true)
+                {
                     queue.push_back(handler);
                 }
             }
@@ -763,100 +926,6 @@ fn disambiguate_lvt_names(entries: &mut [LvtEntry]) {
         occupied.insert(name.clone());
         identity_names.insert(identity, name.clone());
         entries[index].name = name;
-    }
-}
-
-fn collect_local_slots(expr: &Expr, slots: &mut HashSet<u16>) {
-    match expr {
-        Expr::LocalVar(local) => {
-            slots.insert(local.slot);
-        }
-        Expr::BinOp(_, left, right)
-        | Expr::Assign {
-            lhs: left,
-            rhs: right,
-        } => {
-            collect_local_slots(left, slots);
-            collect_local_slots(right, slots);
-        }
-        Expr::UnOp(_, value)
-        | Expr::Cast(_, _, value)
-        | Expr::InstanceOf(value, _)
-        | Expr::ArrayLength(value)
-        | Expr::Monitor { object: value, .. }
-        | Expr::Throw(value) => collect_local_slots(value, slots),
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            if let TernaryCondition::Expression(condition) = cond {
-                collect_local_slots(condition, slots);
-            }
-            collect_local_slots(then_expr, slots);
-            collect_local_slots(else_expr, slots);
-        }
-        Expr::SwitchExpression { selector, arms } => {
-            collect_local_slots(selector, slots);
-            for (_, value) in arms {
-                collect_local_slots(value, slots);
-            }
-        }
-        Expr::Field { object, value, .. } => {
-            if let Some(object) = object {
-                collect_local_slots(object, slots);
-            }
-            if let Some(value) = value {
-                collect_local_slots(value, slots);
-            }
-        }
-        Expr::Invoke { object, args, .. } => {
-            if let Some(object) = object {
-                collect_local_slots(object, slots);
-            }
-            for argument in args {
-                collect_local_slots(argument, slots);
-            }
-        }
-        Expr::InvokeDynamic { args, .. } | Expr::New { args, .. } => {
-            for argument in args {
-                collect_local_slots(argument, slots);
-            }
-        }
-        Expr::ArrayLoad { array, index, .. } => {
-            collect_local_slots(array, slots);
-            collect_local_slots(index, slots);
-        }
-        Expr::ArrayStore {
-            array,
-            index,
-            value,
-        } => {
-            collect_local_slots(array, slots);
-            collect_local_slots(index, slots);
-            collect_local_slots(value, slots);
-        }
-        Expr::NewArray {
-            dimensions,
-            initializer,
-            ..
-        } => {
-            for dimension in dimensions {
-                collect_local_slots(dimension, slots);
-            }
-            if let Some(initializer) = initializer {
-                for value in initializer {
-                    collect_local_slots(value, slots);
-                }
-            }
-        }
-        Expr::Return(Some(value)) => collect_local_slots(value, slots),
-        Expr::Const(_)
-        | Expr::Null
-        | Expr::This(_)
-        | Expr::IInc { .. }
-        | Expr::Return(None)
-        | Expr::Opaque { .. } => {}
     }
 }
 
@@ -955,24 +1024,28 @@ fn instruction_local_load_slot(instruction: &Instruction) -> Option<u16> {
 
 fn merge_entry(
     entries: &mut HashMap<BlockId, BlockEntryState>,
-    incoming_states: &mut HashMap<(BlockId, BlockId), BlockEntryState>,
+    incoming_states: &mut HashMap<BlockId, BTreeMap<BlockId, Arc<BlockEntryState>>>,
     source: BlockId,
     block: BlockId,
-    incoming: &BlockEntryState,
+    incoming: &Arc<BlockEntryState>,
     cfg: &Cfg,
     context: &RenderContext<'_>,
 ) -> bool {
-    let before = entries.get(&block).map(state_fingerprint);
-    incoming_states.insert((block, source), incoming.clone());
-    let mut contributions = incoming_states
+    let states = incoming_states.entry(block).or_default();
+    states.insert(source, Arc::clone(incoming));
+    let contributions = states
         .iter()
-        .filter(|((target, _), _)| *target == block)
-        .map(|((_, source), state)| (*source, state.clone()))
+        .map(|(source, state)| (*source, state.as_ref()))
         .collect::<Vec<_>>();
-    contributions.sort_by_key(|(source, _)| *source);
-    let Some((first_source, mut current)) = contributions.first().cloned() else {
-        return false;
-    };
+    let (first_source, first) = contributions[0];
+    if contributions.len() == 1 {
+        if entries.get(&block) == Some(first) {
+            return false;
+        }
+        entries.insert(block, first.clone());
+        return true;
+    }
+    let mut current = first.clone();
     let switch_values = recover_switch_entry_values(entries, cfg, context, block, &contributions);
     let mut previous_sources = vec![first_source];
     let offset = cfg.block(block).start_offset;
@@ -985,7 +1058,7 @@ fn merge_entry(
             if left.ty != right.ty {
                 left.ty = merge_type(&left.ty, &right.ty);
             }
-            if format!("{:?}", left.expr) != format!("{:?}", right.expr) {
+            if left.expr != right.expr {
                 left.expr = merge_expr(&left.expr, &right.expr)
                     .or_else(|| {
                         merge_branch_values(
@@ -1018,8 +1091,7 @@ fn merge_entry(
         }
     }
     current.local_values = merge_local_values(cfg, block, &contributions);
-    let after = state_fingerprint(&current);
-    let changed = before.as_deref() != Some(after.as_str());
+    let changed = entries.get(&block) != Some(&current);
     entries.insert(block, current);
     changed
 }
@@ -1027,7 +1099,7 @@ fn merge_entry(
 fn merge_local_values(
     cfg: &Cfg,
     block: BlockId,
-    contributions: &[(BlockId, BlockEntryState)],
+    contributions: &[(BlockId, &BlockEntryState)],
 ) -> HashMap<u16, Expr> {
     let target_offset = cfg.block(block).start_offset;
     let forward = contributions
@@ -1053,11 +1125,7 @@ fn merge_local_values(
         let Some(Some(first)) = values.first() else {
             continue;
         };
-        let fingerprint = format!("{:?}", first);
-        if values
-            .iter()
-            .all(|value| value.is_some_and(|value| format!("{:?}", value) == fingerprint))
-        {
+        if values.iter().all(|value| *value == Some(*first)) {
             merged.insert(slot, (*first).clone());
         }
     }
@@ -1069,7 +1137,7 @@ fn recover_switch_entry_values(
     cfg: &Cfg,
     context: &RenderContext<'_>,
     join: BlockId,
-    contributions: &[(BlockId, BlockEntryState)],
+    contributions: &[(BlockId, &BlockEntryState)],
 ) -> HashMap<usize, Expr> {
     let mut recovered = HashMap::new();
     let Some(stack_len) = contributions
@@ -1079,15 +1147,11 @@ fn recover_switch_entry_values(
     else {
         return recovered;
     };
-    let contribution_refs = contributions
-        .iter()
-        .map(|(source, state)| (*source, state))
-        .collect::<Vec<_>>();
     for stack_index in 0..stack_len {
-        let first = format!("{:?}", contributions[0].1.stack[stack_index].expr);
+        let first = &contributions[0].1.stack[stack_index].expr;
         if contributions
             .iter()
-            .all(|(_, state)| format!("{:?}", state.stack[stack_index].expr) == first)
+            .all(|(_, state)| &state.stack[stack_index].expr == first)
         {
             continue;
         }
@@ -1096,7 +1160,7 @@ fn recover_switch_entry_values(
             cfg,
             context,
             join,
-            &contribution_refs,
+            contributions,
             stack_index,
             &HashSet::new(),
         ) {
@@ -1235,7 +1299,7 @@ fn recover_switch_value(
                     complete = false;
                     break;
                 };
-                if format!("{:?}", expression) != format!("{:?}", right) {
+                if &expression != right {
                     let Some(merged) = merge_expr(&expression, right).or_else(|| {
                         merge_branch_values(
                             entries,
@@ -1275,7 +1339,7 @@ fn merge_switch_arm_value(
     let mut merged_sources = vec![*first_source];
     for (source, state) in states.iter().skip(1) {
         let right = &state.stack.get(stack_index)?.expr;
-        if format!("{:?}", expression) != format!("{:?}", right) {
+        if &expression != right {
             let Some(merged) = merge_expr(&expression, right).or_else(|| {
                 merge_branch_values(
                     entries,
@@ -1427,7 +1491,7 @@ fn branch_distance(
     None
 }
 
-fn render_branch_condition(opcode: u8, stack: &[SlotInfo]) -> Option<Expr> {
+pub(crate) fn render_branch_condition(opcode: u8, stack: &[SlotInfo]) -> Option<Expr> {
     use crate::classfile::opcodes::opc;
 
     let top = stack.last()?;
@@ -1520,19 +1584,6 @@ fn merge_type(left: &JavaType, right: &JavaType) -> JavaType {
     }
 }
 
-fn state_fingerprint(state: &BlockEntryState) -> String {
-    let mut local_values = state
-        .local_values
-        .iter()
-        .map(|(slot, value)| (*slot, format!("{:?}", value)))
-        .collect::<Vec<_>>();
-    local_values.sort_by_key(|(slot, _)| *slot);
-    format!(
-        "{:?}|{:?}|{:?}",
-        state.stack, state.local_types, local_values
-    )
-}
-
 fn concat_recipes(class: &ClassFile) -> HashMap<u16, String> {
     let mut recipes = HashMap::new();
     for attribute in &class.attributes {
@@ -1540,7 +1591,7 @@ fn concat_recipes(class: &ClassFile) -> HashMap<u16, String> {
             for (index, method) in methods.iter().enumerate() {
                 if let Some(&constant_index) = method.arguments.first() {
                     if let Ok(CpEntry::String(recipe)) = class.constant_pool.get(constant_index) {
-                        recipes.insert(index as u16, recipe.clone());
+                        recipes.insert(index as u16, recipe.to_string());
                     }
                 }
             }
@@ -1557,8 +1608,8 @@ fn detects_coroutine_state_machine(code: &CodeAttribute, class: &ClassFile) -> b
         matches!(
             class.constant_pool.get(index),
             Ok(CpEntry::Methodref(member) | CpEntry::InterfaceMethodref(member))
-                if member.class_name == "kotlin/coroutines/intrinsics/IntrinsicsKt"
-                    && member.name == "getCOROUTINE_SUSPENDED"
+                if member.class_name.as_ref() == "kotlin/coroutines/intrinsics/IntrinsicsKt"
+                    && member.name.as_ref() == "getCOROUTINE_SUSPENDED"
         )
     })
 }

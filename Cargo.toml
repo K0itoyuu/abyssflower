@@ -1,6 +1,6 @@
 [package]
 name = "abyssflower"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "A high-performance JVM bytecode decompiler written in Rust, with first-class Kotlin support"
 license = "Apache-2.0"
@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "abyssflower_lib"
 path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
+
+[[bench]]
+name = "performance"
+harness = false
 
 [dependencies]
 thiserror  = "1.0.69"

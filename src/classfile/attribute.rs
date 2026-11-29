@@ -5,7 +5,7 @@
 /// inspected later without re-reading the file.
 use crate::classfile::constant_pool::ConstantPool;
 use crate::classfile::cursor::Cursor;
-use crate::classfile::instruction::{self, Instruction};
+use crate::classfile::instruction::{self, InstructionSlice};
 use crate::error::{DecompileError, Result};
 
 // ── Exception table entry (inside Code attribute) ──────────────────────────
@@ -148,7 +148,7 @@ pub enum Attribute {
 pub struct CodeAttribute {
     pub max_stack: u16,
     pub max_locals: u16,
-    pub instructions: Vec<Instruction>,
+    pub instructions: InstructionSlice,
     pub exception_table: Vec<ExceptionHandler>,
     pub attributes: Vec<Attribute>,
 }
@@ -307,8 +307,8 @@ fn parse_code(cur: &mut Cursor, pool: &ConstantPool, version: (u16, u16)) -> Res
     } else {
         (cur.read_u16()?, cur.read_u16()?, cur.read_u32()? as usize)
     };
-    let code_bytes = cur.sub_cursor(code_len)?.remaining_slice().to_vec();
-    let instructions = instruction::decode(&code_bytes)?;
+    let code = cur.sub_cursor(code_len)?;
+    let instructions = instruction::decode(code.remaining_slice())?.into();
 
     let ex_count = cur.read_u16()?;
     let mut exception_table = Vec::with_capacity(ex_count as usize);
@@ -401,7 +401,7 @@ fn parse_enclosing_method(cur: &mut Cursor, pool: &ConstantPool) -> Result<Attri
         use crate::classfile::constant_pool::CpEntry;
         match pool.get(method_idx)? {
             CpEntry::NameAndType { name, descriptor } => {
-                (Some(name.clone()), Some(descriptor.clone()))
+                (Some(name.to_string()), Some(descriptor.to_string()))
             }
             _ => {
                 return Err(DecompileError::CpTypeMismatch {
@@ -547,7 +547,7 @@ fn parse_module(cur: &mut Cursor, pool: &ConstantPool) -> Result<Attribute> {
     use crate::classfile::constant_pool::CpEntry;
     let mod_idx = cur.read_u16()?;
     let module_name = match pool.get(mod_idx)? {
-        CpEntry::Module(s) => s.clone(),
+        CpEntry::Module(s) => s.to_string(),
         _ => {
             return Err(DecompileError::CpTypeMismatch {
                 index: mod_idx,
@@ -569,7 +569,7 @@ fn parse_module(cur: &mut Cursor, pool: &ConstantPool) -> Result<Attribute> {
     for _ in 0..req_count {
         let ridx = cur.read_u16()?;
         let rname = match pool.get(ridx)? {
-            CpEntry::Module(s) => s.clone(),
+            CpEntry::Module(s) => s.to_string(),
             _ => String::new(),
         };
         let flags = cur.read_u16()?;
@@ -591,7 +591,7 @@ fn parse_module(cur: &mut Cursor, pool: &ConstantPool) -> Result<Attribute> {
     for _ in 0..exp_count {
         let pidx = cur.read_u16()?;
         let pname = match pool.get(pidx)? {
-            CpEntry::Package(s) => s.clone(),
+            CpEntry::Package(s) => s.to_string(),
             _ => String::new(),
         };
         let flags = cur.read_u16()?;
@@ -600,7 +600,7 @@ fn parse_module(cur: &mut Cursor, pool: &ConstantPool) -> Result<Attribute> {
         for _ in 0..to_count {
             let tidx = cur.read_u16()?;
             to.push(match pool.get(tidx)? {
-                CpEntry::Module(s) => s.clone(),
+                CpEntry::Module(s) => s.to_string(),
                 _ => String::new(),
             });
         }
@@ -616,7 +616,7 @@ fn parse_module(cur: &mut Cursor, pool: &ConstantPool) -> Result<Attribute> {
     for _ in 0..open_count {
         let pidx = cur.read_u16()?;
         let pname = match pool.get(pidx)? {
-            CpEntry::Package(s) => s.clone(),
+            CpEntry::Package(s) => s.to_string(),
             _ => String::new(),
         };
         let flags = cur.read_u16()?;
@@ -625,7 +625,7 @@ fn parse_module(cur: &mut Cursor, pool: &ConstantPool) -> Result<Attribute> {
         for _ in 0..to_count {
             let tidx = cur.read_u16()?;
             to.push(match pool.get(tidx)? {
-                CpEntry::Module(s) => s.clone(),
+                CpEntry::Module(s) => s.to_string(),
                 _ => String::new(),
             });
         }

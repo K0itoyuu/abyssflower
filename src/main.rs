@@ -97,13 +97,20 @@ fn main() -> ExitCode {
         max_archive_size: cli.max_archive_size,
         max_archive_entry_size: cli.max_archive_entry_size,
     });
+    let mut writer = match OutputWriter::new(cli.output.as_deref()) {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("Error: could not open output directory: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let mut failed = false;
     if let Some(jar) = &cli.jar {
         if let Some(entry) = &cli.entry {
             match decompiler.decompile_jar_entry(jar, entry) {
                 Ok(output) => {
-                    if let Err(error) = emit(&output, cli.output.as_deref(), Some(entry)) {
+                    if let Err(error) = writer.emit(&output, Some(entry)) {
                         eprintln!("Error: could not write output: {error}");
                         failed = true;
                     }
@@ -114,14 +121,21 @@ fn main() -> ExitCode {
                 }
             }
         } else {
-            let Some(output_dir) = cli.output.as_deref() else {
+            if cli.output.is_none() {
                 eprintln!("Error: --output is required when decompiling a complete archive");
                 return ExitCode::from(2);
-            };
-            match decompiler.decompile_jar(jar) {
-                Ok(outputs) => {
-                    failed |= emit_all(&outputs, Some(output_dir));
+            }
+            match decompiler.decompile_jar_into(jar, |output| {
+                if let Err(error) = writer.emit(&output, None) {
+                    eprintln!(
+                        "Error: could not write output for {}: {error}",
+                        output.class_name
+                    );
+                    failed = true;
                 }
+                Ok(())
+            }) {
+                Ok(()) => {}
                 Err(error) => {
                     eprintln!("Error: {}: {error}", jar.display());
                     failed = true;
@@ -139,10 +153,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         if cli.files.len() > 1 || contains_directory {
-            match decompiler.decompile_paths(&cli.files) {
-                Ok(outputs) => {
-                    failed |= emit_all(&outputs, cli.output.as_deref());
+            match decompiler.decompile_paths_into(&cli.files, |output| {
+                if let Err(error) = writer.emit(&output, None) {
+                    eprintln!(
+                        "Error: could not write output for {}: {error}",
+                        output.class_name
+                    );
+                    failed = true;
                 }
+                Ok(())
+            }) {
+                Ok(()) => {}
                 Err(error) => {
                     eprintln!("Error: could not decompile inputs: {error}");
                     failed = true;
@@ -152,7 +173,7 @@ fn main() -> ExitCode {
             for path in &cli.files {
                 match decompiler.decompile_file(path) {
                     Ok(output) => {
-                        if let Err(error) = emit(&output, cli.output.as_deref(), path.to_str()) {
+                        if let Err(error) = writer.emit(&output, path.to_str()) {
                             eprintln!(
                                 "Error: could not write output for {}: {error}",
                                 path.display()
@@ -176,49 +197,64 @@ fn main() -> ExitCode {
     }
 }
 
-fn emit_all(outputs: &[DecompileOutput], output_dir: Option<&Path>) -> bool {
-    let mut failed = false;
-    for output in outputs {
-        if let Err(error) = emit(output, output_dir, None) {
-            eprintln!(
-                "Error: could not write output for {}: {error}",
-                output.class_name
-            );
-            failed = true;
-        }
-    }
-    failed
+struct OutputWriter {
+    directory: Option<(PathBuf, cap_std::fs::Dir)>,
+    created_directories: std::collections::HashSet<PathBuf>,
 }
 
-fn emit(output: &DecompileOutput, output_dir: Option<&Path>, origin: Option<&str>) -> Result<()> {
-    for diagnostic in &output.diagnostics {
-        eprintln!("Warning: {}", diagnostic.message);
+impl OutputWriter {
+    fn new(output_dir: Option<&Path>) -> Result<Self> {
+        let directory = output_dir
+            .map(|dir| -> Result<_> {
+                std::fs::create_dir_all(dir)?;
+                let root = std::fs::canonicalize(dir)?;
+                let directory =
+                    cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+                Ok((root, directory))
+            })
+            .transpose()?;
+        Ok(Self {
+            directory,
+            created_directories: Default::default(),
+        })
     }
-    if let Some(dir) = output_dir {
-        let path = write_output(dir, output)?;
-        eprintln!("Wrote {}", path.display());
-    } else {
-        if let Some(origin) = origin {
-            println!("// Decompiled from: {origin}");
+
+    fn emit(&mut self, output: &DecompileOutput, origin: Option<&str>) -> Result<()> {
+        for diagnostic in &output.diagnostics {
+            eprintln!("Warning: {}", diagnostic.message);
         }
-        print!("{}", output.source);
+        if self.directory.is_some() {
+            let path = self.write(output)?;
+            eprintln!("Wrote {}", path.display());
+        } else {
+            if let Some(origin) = origin {
+                println!("// Decompiled from: {origin}");
+            }
+            print!("{}", output.source);
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn write(&mut self, output: &DecompileOutput) -> Result<PathBuf> {
+        let (root, directory) = self.directory.as_ref().unwrap();
+        let relative = output_path(Path::new(""), output)?;
+        if let Some(parent) = relative.parent() {
+            if !self.created_directories.contains(parent) {
+                directory.create_dir_all(parent)?;
+                self.created_directories.insert(parent.to_path_buf());
+            }
+        }
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        let mut file = directory.open_with(&relative, &options)?;
+        file.write_all(output.source.as_bytes())?;
+        Ok(root.join(relative))
+    }
 }
 
+#[cfg(test)]
 fn write_output(dir: &Path, output: &DecompileOutput) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let root = std::fs::canonicalize(dir)?;
-    let relative = output_path(Path::new(""), output)?;
-    let directory = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
-    if let Some(parent) = relative.parent() {
-        directory.create_dir_all(parent)?;
-    }
-    let mut options = cap_std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    let mut file = directory.open_with(&relative, &options)?;
-    file.write_all(output.source.as_bytes())?;
-    Ok(root.join(relative))
+    OutputWriter::new(Some(dir))?.write(output)
 }
 
 fn output_path(dir: &Path, output: &DecompileOutput) -> Result<PathBuf> {
@@ -298,7 +334,9 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         #[cfg(windows)]
         if let Err(error) = std::os::windows::fs::symlink_dir(&outside, &link) {
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314)
+            {
                 std::fs::remove_dir_all(root).unwrap();
                 std::fs::remove_dir_all(outside).unwrap();
                 return;

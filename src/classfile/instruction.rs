@@ -6,6 +6,59 @@
 use crate::classfile::cursor::Cursor;
 use crate::classfile::opcodes::opc;
 use crate::error::{DecompileError, Result};
+use std::ops::{Deref, DerefMut, Range};
+use std::sync::Arc;
+
+/// A view into one method's decoded instructions. CFG and statement nodes
+/// share this storage; coroutine normalization uses copy-on-write mutation.
+#[derive(Debug, Clone, Default)]
+pub struct InstructionSlice {
+    data: Arc<[Instruction]>,
+    range: Range<usize>,
+}
+
+impl InstructionSlice {
+    pub fn slice(&self, range: Range<usize>) -> Self {
+        assert!(range.start <= range.end && range.end <= self.len());
+        Self {
+            data: Arc::clone(&self.data),
+            range: self.range.start + range.start..self.range.start + range.end,
+        }
+    }
+}
+
+impl From<Vec<Instruction>> for InstructionSlice {
+    fn from(instructions: Vec<Instruction>) -> Self {
+        let range = 0..instructions.len();
+        Self {
+            data: instructions.into(),
+            range,
+        }
+    }
+}
+
+impl Deref for InstructionSlice {
+    type Target = [Instruction];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data[self.range.clone()]
+    }
+}
+
+impl DerefMut for InstructionSlice {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut Arc::make_mut(&mut self.data)[self.range.clone()]
+    }
+}
+
+impl<'a> IntoIterator for &'a InstructionSlice {
+    type Item = &'a Instruction;
+    type IntoIter = std::slice::Iter<'a, Instruction>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 // ── Instruction ────────────────────────────────────────────────────────────
 

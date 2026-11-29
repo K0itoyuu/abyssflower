@@ -99,12 +99,118 @@ pub fn render_expr(expr: &Expr) -> String {
 }
 
 fn render_expr_prec(expr: &Expr, parent_prec: u8) -> String {
-    let s = render_expr_inner(expr);
-    let my_prec = expr.precedence();
-    if my_prec > parent_prec {
-        format!("({})", s)
-    } else {
-        s
+    let mut output = String::new();
+    write_expr(expr, parent_prec, &mut output);
+    output
+}
+
+/// Write recursive expression forms into one buffer. Specialized bootstrap
+/// expressions still use their own source-recovery helpers.
+fn write_expr(expr: &Expr, parent_prec: u8, output: &mut String) {
+    let parentheses = expr.precedence() > parent_prec;
+    if parentheses {
+        output.push('(');
+    }
+    match expr {
+        Expr::BinOp(op, left, right) => {
+            write_expr(left, op.precedence(), output);
+            output.push(' ');
+            output.push_str(op.symbol());
+            output.push(' ');
+            write_expr(right, op.precedence(), output);
+        }
+        Expr::UnOp(op, value) => {
+            output.push_str(op.symbol());
+            write_expr(value, 1, output);
+        }
+        Expr::Cast(kind, ty, value) => {
+            output.push('(');
+            output.push_str(&if *kind == CastKind::CheckCast {
+                render_type(ty)
+            } else {
+                render_cast_type(*kind).to_string()
+            });
+            output.push(')');
+            write_expr(value, 1, output);
+        }
+        Expr::InstanceOf(value, ty) => {
+            write_expr(value, 6, output);
+            output.push_str(" instanceof ");
+            output.push_str(&render_type(ty));
+        }
+        Expr::Field {
+            dir: FieldDir::Get,
+            owner,
+            name,
+            object,
+            ..
+        } => {
+            if let Some(object) = object {
+                write_expr(object, 0, output);
+            } else {
+                output.push_str(&simple_name(owner));
+            }
+            output.push('.');
+            output.push_str(name);
+        }
+        Expr::Invoke {
+            kind,
+            owner,
+            name,
+            object,
+            args,
+            ..
+        } => {
+            if *kind == InvokeKind::Static || object.is_none() {
+                output.push_str(&simple_name(owner));
+            } else {
+                write_expr(object.as_ref().unwrap(), 0, output);
+            }
+            output.push('.');
+            output.push_str(name);
+            output.push('(');
+            write_args(args, output);
+            output.push(')');
+        }
+        Expr::New {
+            class_name, args, ..
+        } => {
+            output.push_str("new ");
+            output.push_str(&simple_name(class_name));
+            output.push('(');
+            write_args(args, output);
+            output.push(')');
+        }
+        Expr::Assign { lhs, rhs } => {
+            write_expr(lhs, 14, output);
+            output.push_str(" = ");
+            write_expr(rhs, 15, output);
+        }
+        Expr::ArrayLength(value) => {
+            write_expr(value, 0, output);
+            output.push_str(".length");
+        }
+        Expr::Throw(value) | Expr::Return(Some(value)) => {
+            output.push_str(if matches!(expr, Expr::Throw(_)) {
+                "throw "
+            } else {
+                "return "
+            });
+            write_expr(value, 15, output);
+        }
+        _ => output.push_str(&render_expr_inner(expr)),
+    }
+    if parentheses {
+        output.push(')');
+    }
+}
+
+fn write_args(args: &[Expr], output: &mut String) {
+    for (index, argument) in args.iter().enumerate() {
+        if index != 0 {
+            output.push_str(", ");
+        }
+        write_expr(argument, 15, output);
     }
 }
 
@@ -113,6 +219,7 @@ fn render_expr_inner(expr: &Expr) -> String {
         // ── leaves ────────────────────────────────────────────────────
         Expr::Null => "null".into(),
         Expr::This(_) => "this".into(),
+        Expr::Name(name) => name.clone(),
 
         Expr::Const(c) => render_const(c),
 
@@ -121,38 +228,6 @@ fn render_expr_inner(expr: &Expr) -> String {
                 name.clone()
             } else {
                 format!("var{}", lv.slot)
-            }
-        }
-
-        // ── arithmetic / logical ──────────────────────────────────────
-        Expr::BinOp(op, lhs, rhs) => {
-            let prec = op.precedence();
-            format!(
-                "{} {} {}",
-                render_expr_prec(lhs, prec),
-                op.symbol(),
-                render_expr_prec(rhs, prec)
-            )
-        }
-
-        Expr::UnOp(op, operand) => {
-            format!("{}{}", op.symbol(), render_expr_prec(operand, 1))
-        }
-
-        // ── casts ─────────────────────────────────────────────────────
-        Expr::Cast(kind, ty, inner) => {
-            match kind {
-                CastKind::CheckCast => {
-                    format!("({}){}", render_type(ty), render_expr_prec(inner, 1))
-                }
-                _ => {
-                    // Primitive narrowing/widening — emit explicit cast
-                    format!(
-                        "({}){}",
-                        render_cast_type(*kind),
-                        render_expr_prec(inner, 1)
-                    )
-                }
             }
         }
 
@@ -175,6 +250,11 @@ fn render_expr_inner(expr: &Expr) -> String {
             )
         }
 
+        Expr::Coalesce { value, fallback } => format!(
+            "java.util.Optional.ofNullable({}).orElseGet(() -> {})",
+            render_expr(value),
+            render_expr(fallback)
+        ),
         Expr::SwitchExpression { selector, arms } => {
             let rendered_arms = arms
                 .iter()
@@ -186,26 +266,6 @@ fn render_expr_inner(expr: &Expr) -> String {
                 .join(" ");
             format!("switch ({}) {{ {} }}", render_expr(selector), rendered_arms)
         }
-
-        Expr::InstanceOf(obj, ty) => {
-            format!(
-                "{} instanceof {}",
-                render_expr_prec(obj, 6),
-                render_type(ty)
-            )
-        }
-
-        // ── field access ──────────────────────────────────────────────
-        Expr::Field {
-            dir: FieldDir::Get,
-            owner,
-            name,
-            object,
-            ..
-        } => match object {
-            Some(obj) => format!("{}.{}", render_expr_prec(obj, 0), name),
-            None => format!("{}.{}", simple_name(owner), name),
-        },
 
         Expr::Field {
             dir: FieldDir::Put,
@@ -225,27 +285,6 @@ fn render_expr_inner(expr: &Expr) -> String {
                 .map(|v| render_value_for_descriptor(v, descriptor))
                 .unwrap_or_default();
             format!("{} = {}", lhs, rhs)
-        }
-
-        // ── method invocations ────────────────────────────────────────
-        Expr::Invoke {
-            kind,
-            owner,
-            name,
-            object,
-            args,
-            ..
-        } => {
-            let args_str = args.iter().map(render_expr).collect::<Vec<_>>().join(", ");
-            match (kind, object) {
-                (InvokeKind::Static, _) => format!("{}.{}({})", simple_name(owner), name, args_str),
-                (InvokeKind::Special, Some(obj)) if name == "<init>" => {
-                    // <init> calls are handled at the new-object level; fallback
-                    format!("{}.{}({})", render_expr_prec(obj, 0), name, args_str)
-                }
-                (_, Some(obj)) => format!("{}.{}({})", render_expr_prec(obj, 0), name, args_str),
-                (_, None) => format!("{}.{}({})", simple_name(owner), name, args_str),
-            }
         }
 
         Expr::InvokeDynamic {
@@ -343,8 +382,8 @@ fn render_expr_inner(expr: &Expr) -> String {
             // Look up the pre-compiled lambda body by bootstrap_attr_index.
             if let Some(lambda) = lambda_body {
                 return match lambda {
-                    LambdaBootstrap::Lambda(body) => body.clone(),
-                    LambdaBootstrap::KotlinLambda { body, .. } => body.clone(),
+                    LambdaBootstrap::Lambda(body) => body.to_string(),
+                    LambdaBootstrap::KotlinLambda { body, .. } => body.to_string(),
                     LambdaBootstrap::MethodReference {
                         reference_kind,
                         owner,
@@ -393,10 +432,6 @@ fn render_expr_inner(expr: &Expr) -> String {
             )
         }
 
-        Expr::ArrayLength(arr) => {
-            format!("{}.length", render_expr_prec(arr, 0))
-        }
-
         Expr::NewArray {
             kind,
             type_,
@@ -418,19 +453,6 @@ fn render_expr_inner(expr: &Expr) -> String {
                 }
                 NewKind::Object => format!("new {}()", render_type(type_)),
             }
-        }
-
-        // ── object creation ───────────────────────────────────────────
-        Expr::New {
-            class_name, args, ..
-        } => {
-            let args_str = args.iter().map(render_expr).collect::<Vec<_>>().join(", ");
-            format!("new {}({})", simple_name(class_name), args_str)
-        }
-
-        // ── assignment ────────────────────────────────────────────────
-        Expr::Assign { lhs, rhs } => {
-            format!("{} = {}", render_expr_prec(lhs, 14), render_expr(rhs))
         }
 
         // ── misc ──────────────────────────────────────────────────────
@@ -456,16 +478,12 @@ fn render_expr_inner(expr: &Expr) -> String {
             }
         }
 
-        Expr::Throw(exc) => format!("throw {}", render_expr(exc)),
-
-        Expr::Return(Some(val)) => {
-            format!("return {}", render_expr(val))
-        }
         Expr::Return(None) => "return".into(),
 
         Expr::Opaque { opcode, offset } => {
             format!("/*opaque opcode=0x{:02x} @{}*/", opcode, offset)
         }
+        _ => unreachable!("recursive expression is written directly"),
     }
 }
 

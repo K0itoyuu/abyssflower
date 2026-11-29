@@ -759,7 +759,7 @@ fn render_expr_concat(expr: &Expr, pool: &ConstantPool, cf: &ClassFile) -> Strin
                     if let Some(bsm) = bsm_list.get(*bootstrap_index as usize) {
                         if let Some(&str_idx) = bsm.arguments.first() {
                             if let Ok(CpEntry::String(s)) = pool.get(str_idx) {
-                                return Some(s.clone());
+                                return Some(s.to_string());
                             }
                         }
                     }

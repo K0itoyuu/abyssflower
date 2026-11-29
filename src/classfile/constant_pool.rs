@@ -4,6 +4,7 @@
 /// Long and Double entries occupy two slots; the second slot is `None`.
 use crate::classfile::cursor::Cursor;
 use crate::error::{DecompileError, Result};
+use std::sync::Arc;
 
 // ── tag constants ──────────────────────────────────────────────────────────
 
@@ -29,7 +30,7 @@ pub const TAG_PACKAGE: u8 = 20;
 
 #[derive(Debug, Clone)]
 pub enum RawCpEntry {
-    Utf8(String),
+    Utf8(Arc<str>),
     Integer(i32),
     Float(f32),
     Long(i64),
@@ -85,44 +86,44 @@ pub enum RawCpEntry {
 
 #[derive(Debug, Clone)]
 pub enum CpEntry {
-    Utf8(String),
+    Utf8(Arc<str>),
     Integer(i32),
     Float(f32),
     Long(i64),
     Double(f64),
-    Class(String),  // binary name, e.g. "java/lang/Object"
-    String(String), // string value
+    Class(Arc<str>), // shared with the original UTF-8 constant
+    String(Arc<str>),
     Fieldref(MemberRef),
     Methodref(MemberRef),
     InterfaceMethodref(MemberRef),
     NameAndType {
-        name: String,
-        descriptor: String,
+        name: Arc<str>,
+        descriptor: Arc<str>,
     },
     MethodHandle {
         reference_kind: u8,
         reference: Box<CpEntry>,
     },
-    MethodType(String), // descriptor
+    MethodType(Arc<str>), // descriptor
     Dynamic {
         bootstrap_attr_index: u16,
-        name: String,
-        descriptor: String,
+        name: Arc<str>,
+        descriptor: Arc<str>,
     },
     InvokeDynamic {
         bootstrap_attr_index: u16,
-        name: String,
-        descriptor: String,
+        name: Arc<str>,
+        descriptor: Arc<str>,
     },
-    Module(String),
-    Package(String),
+    Module(Arc<str>),
+    Package(Arc<str>),
 }
 
 #[derive(Debug, Clone)]
 pub struct MemberRef {
-    pub class_name: String,
-    pub name: String,
-    pub descriptor: String,
+    pub class_name: Arc<str>,
+    pub name: Arc<str>,
+    pub descriptor: Arc<str>,
 }
 
 // ── constant pool ──────────────────────────────────────────────────────────
@@ -148,7 +149,7 @@ impl ConstantPool {
         while i < count {
             let tag = cur.read_u8()?;
             let entry = match tag {
-                TAG_UTF8 => RawCpEntry::Utf8(cur.read_mutf8()?),
+                TAG_UTF8 => RawCpEntry::Utf8(cur.read_mutf8()?.into()),
                 TAG_INTEGER => RawCpEntry::Integer(cur.read_i32()?),
                 TAG_FLOAT => RawCpEntry::Float(cur.read_f32()?),
                 TAG_LONG => {
@@ -220,7 +221,7 @@ impl ConstantPool {
         }
 
         // Helper: resolve a Utf8 string from raw entries
-        let get_utf8 = |raw: &Vec<Option<RawCpEntry>>, idx: u16| -> Result<String> {
+        let get_utf8 = |raw: &Vec<Option<RawCpEntry>>, idx: u16| -> Result<Arc<str>> {
             match raw.get(idx as usize).and_then(|e| e.as_ref()) {
                 Some(RawCpEntry::Utf8(s)) => Ok(s.clone()),
                 Some(_) => Err(DecompileError::CpTypeMismatch {
@@ -411,7 +412,7 @@ impl ConstantPool {
                                     _ => unreachable!(),
                                 }
                             }
-                            _ => CpEntry::Utf8(format!("#{}", reference_index)),
+                            _ => CpEntry::Utf8(format!("#{}", reference_index).into()),
                         };
                         CpEntry::MethodHandle {
                             reference_kind: *reference_kind,
@@ -442,7 +443,7 @@ impl ConstantPool {
     /// Convenience: get a Utf8 string.
     pub fn utf8(&self, index: u16) -> Result<&str> {
         match self.get(index)? {
-            CpEntry::Utf8(s) => Ok(s.as_str()),
+            CpEntry::Utf8(s) => Ok(s.as_ref()),
             _ => Err(DecompileError::CpTypeMismatch {
                 index,
                 expected: "Utf8",
@@ -454,7 +455,7 @@ impl ConstantPool {
     /// Convenience: get a class binary name.
     pub fn class_name(&self, index: u16) -> Result<&str> {
         match self.get(index)? {
-            CpEntry::Class(s) => Ok(s.as_str()),
+            CpEntry::Class(s) => Ok(s.as_ref()),
             _ => Err(DecompileError::CpTypeMismatch {
                 index,
                 expected: "Class",

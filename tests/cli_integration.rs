@@ -152,14 +152,15 @@ fn grouped_kotlin_input_merges_companion_output() {
             "--kotlin",
             "--output",
             output.to_str().unwrap(),
-            "tests/kotlin_classes/pkg/Counter.class",
-            "tests/kotlin_classes/pkg/Counter$Companion.class",
+            "tests/kotlin_classes/companion/A.class",
+            "tests/kotlin_classes/companion/A$Companion.class",
         ])
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(0), "{:?}", result.stderr);
-    let source = std::fs::read_to_string(output.join("pkg/Counter.kt")).unwrap();
+    let source = std::fs::read_to_string(output.join("A.kt")).unwrap();
     assert_eq!(source.matches("companion object Companion").count(), 1);
-    assert!(!output.join("pkg/Counter$Companion.kt").exists());
+    assert!(source.contains("fun test(): String"));
+    assert!(!output.join("A$Companion.kt").exists());
     std::fs::remove_dir_all(output).unwrap();
 }

@@ -667,7 +667,7 @@ pub(super) fn build_string_hash_map(
     for entry in pool.entries() {
         if let CpEntry::String(s) = entry {
             let h = java_string_hashcode(s);
-            map.entry(h).or_default().push(s.clone());
+            map.entry(h).or_default().push(s.to_string());
         }
     }
     map

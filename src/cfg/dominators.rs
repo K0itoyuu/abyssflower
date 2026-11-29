@@ -47,17 +47,14 @@ impl DomTree {
                 // Use ALL predecessors — both regular and exception edges.
                 // Exception handler blocks are only reachable via pred_exceptions,
                 // so we must include them here or they will never get an idom.
-                let all_preds: Vec<BlockId> = block
+                let all_preds = block
                     .preds
                     .iter()
                     .chain(block.pred_exceptions.iter())
-                    .copied()
-                    .collect();
+                    .copied();
 
                 let new_idom_opt = all_preds
-                    .iter()
-                    .filter(|&&p| idom.contains_key(&p))
-                    .copied()
+                    .filter(|p| idom.contains_key(p))
                     .reduce(|acc, p| intersect(acc, p, &idom, &rpo_num));
 
                 if let Some(new_idom) = new_idom_opt {
@@ -158,11 +155,7 @@ pub struct PostDomTree {
 
 impl PostDomTree {
     pub fn compute(cfg: &Cfg) -> Self {
-        let mut postorder = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-        reverse_dfs(cfg, EXIT_BLOCK, &mut visited, &mut postorder);
-        postorder.reverse();
-        let reverse_rpo = postorder;
+        let reverse_rpo = cfg.reverse_rpo();
         let rpo_num: HashMap<BlockId, usize> = reverse_rpo
             .iter()
             .enumerate()
@@ -225,22 +218,6 @@ impl PostDomTree {
     }
 }
 
-fn reverse_dfs(
-    cfg: &Cfg,
-    id: BlockId,
-    visited: &mut std::collections::HashSet<BlockId>,
-    out: &mut Vec<BlockId>,
-) {
-    if !visited.insert(id) {
-        return;
-    }
-    let block = cfg.block(id);
-    for &predecessor in block.preds.iter().chain(block.pred_exceptions.iter()) {
-        reverse_dfs(cfg, predecessor, visited, out);
-    }
-    out.push(id);
-}
-
 /// The "intersect" step in Cooper's algorithm.
 /// Finds the LCA (in the dom tree, using RPO numbering) of `b1` and `b2`.
 fn intersect(
@@ -292,6 +269,70 @@ pub fn find_natural_loops(cfg: &Cfg, dom: &DomTree) -> Vec<NaturalLoop> {
     }
 
     loops
+}
+
+/// A return or throw inside a source loop cannot reach its back-edge, so it is
+/// absent from the natural loop. Keep those terminal paths in the lexical body
+/// while leaving the normal loop continuation outside it.
+pub(crate) fn source_loop_body(
+    cfg: &Cfg,
+    dom: &DomTree,
+    natural_loop: &NaturalLoop,
+) -> Vec<BlockId> {
+    use std::collections::HashSet;
+
+    let mut body = natural_loop.body.iter().copied().collect::<HashSet<_>>();
+    let continuation = [natural_loop.header, natural_loop.tail]
+        .into_iter()
+        .find_map(|block| {
+            let successors = &cfg.block(block).succs;
+            if successors.len() != 2
+                || successors.iter().filter(|next| body.contains(next)).count() != 1
+            {
+                return None;
+            }
+            successors.iter().copied().find(|next| !body.contains(next))
+        });
+    let exits = natural_loop
+        .body
+        .iter()
+        .flat_map(|block| &cfg.block(*block).succs)
+        .copied()
+        .filter(|next| *next != EXIT_BLOCK && !body.contains(next))
+        .collect::<Vec<_>>();
+    for exit in exits {
+        if Some(exit) == continuation {
+            continue;
+        }
+        let mut pending = vec![exit];
+        let mut terminal = HashSet::new();
+        let mut reaches_exit = false;
+        let mut contained = true;
+        while let Some(block) = pending.pop() {
+            if block == EXIT_BLOCK {
+                reaches_exit = true;
+                continue;
+            }
+            if Some(block) == continuation
+                || body.contains(&block)
+                || !dom.dominates(natural_loop.header, block)
+            {
+                contained = false;
+                break;
+            }
+            if terminal.insert(block) {
+                pending.extend(&cfg.block(block).succs);
+            }
+        }
+        if contained && reaches_exit {
+            body.extend(terminal);
+        }
+    }
+    dom.rpo
+        .iter()
+        .copied()
+        .filter(|block| body.contains(block))
+        .collect()
 }
 
 /// Find all blocks in the natural loop with back-edge `tail → header`.

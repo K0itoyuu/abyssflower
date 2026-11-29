@@ -385,7 +385,8 @@ mod cfg_tests {
                 opcode: 0xb1, /*return*/
                 wide: false,
                 kind: InsnKind::NoOperand,
-            }],
+            }]
+            .into(),
             exception_table: vec![],
             attributes: vec![],
         };
@@ -433,7 +434,8 @@ mod cfg_tests {
                     wide: false,
                     kind: InsnKind::NoOperand,
                 },
-            ],
+            ]
+            .into(),
             exception_table: vec![],
             attributes: vec![],
         };

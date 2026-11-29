@@ -30,9 +30,6 @@ pub fn build(code: &CodeAttribute) -> Cfg {
     let leaders = find_leaders(insns, &code.exception_table);
 
     // ── step 2: slice into blocks ───────────────────────────────────────
-    // Map: first-instruction index → BlockId (used for edge construction)
-    let mut index_to_block: HashMap<usize, BlockId> = HashMap::new();
-
     let mut blocks: Vec<BasicBlock> = Vec::new();
     let mut next_id: BlockId = 1; // 0 = ENTRY; incremented for each new real block
 
@@ -45,25 +42,20 @@ pub fn build(code: &CodeAttribute) -> Cfg {
         let is_boundary = i == insns.len() || (i > 0 && leaders.contains(&insns[i].offset));
 
         if is_boundary && i > slice_start {
-            let block_insns: Vec<Instruction> = insns[slice_start..i].to_vec();
+            let block_insns = insns.slice(slice_start..i);
             let block_id = next_id;
             next_id += 1;
-            index_to_block.insert(slice_start, block_id);
             blocks.push(BasicBlock::new(block_id, block_insns));
             slice_start = i;
         }
 
-        if i < insns.len() && leaders.contains(&insns[i].offset) && i == slice_start && i > 0 {
-            // Already handled above; just advance
-        }
         i += 1;
     }
     // Handle the last slice if not yet added
     if slice_start < insns.len() {
-        let block_insns: Vec<Instruction> = insns[slice_start..].to_vec();
+        let block_insns = insns.slice(slice_start..insns.len());
         let block_id = next_id;
         // next_id is not incremented further — no more blocks are created after this
-        index_to_block.insert(slice_start, block_id);
         blocks.push(BasicBlock::new(block_id, block_insns));
     }
 
@@ -145,13 +137,6 @@ pub fn build(code: &CodeAttribute) -> Cfg {
                 blk.succ_exceptions.push(handler_id);
             }
         }
-        // Add pred_exception edges to handler
-        for blk in blocks.iter_mut() {
-            if blk.id == handler_id {
-                // Will be fixed in a second pass below
-                break;
-            }
-        }
 
         exception_ranges.push(ExceptionRange {
             start_pc: start,
@@ -169,10 +154,9 @@ pub fn build(code: &CodeAttribute) -> Cfg {
         .flat_map(|b| b.succ_exceptions.iter().map(move |&h| (b.id, h)))
         .collect();
     for (from_id, handler_id) in exc_edges {
-        if let Some(handler_block) = blocks.iter_mut().find(|b| b.id == handler_id) {
-            if !handler_block.pred_exceptions.contains(&from_id) {
-                handler_block.pred_exceptions.push(from_id);
-            }
+        let handler_block = &mut blocks[handler_id as usize];
+        if !handler_block.pred_exceptions.contains(&from_id) {
+            handler_block.pred_exceptions.push(from_id);
         }
     }
 
@@ -208,16 +192,13 @@ fn find_leaders(
 
     for insn in insns {
         let targets = insn.kind.branch_targets(insn.offset, insn.opcode);
+        let is_branch = !targets.is_empty();
         for t in targets {
             leaders.insert(t);
         }
 
         // Instruction after a branch / return / throw is a new leader
         let falls = insn.can_fall_through();
-        let is_branch = !insn
-            .kind
-            .branch_targets(insn.offset, insn.opcode)
-            .is_empty();
         if is_branch || !falls {
             let next = insn.offset + insn.kind.encoded_length(insn.opcode, insn.offset) as u32;
             if valid_offsets.contains(&next) {
@@ -231,28 +212,22 @@ fn find_leaders(
 
 /// Add a directed edge from `from` to `to`, updating both pred and succ lists.
 fn add_edge(blocks: &mut [BasicBlock], from: BlockId, to: BlockId) {
-    // Avoid duplicate edges
-    let already = blocks
-        .iter()
-        .find(|b| b.id == from)
-        .map(|b| b.succs.contains(&to))
-        .unwrap_or(false);
-    if already {
+    let from = if from == EXIT_BLOCK {
+        blocks.len() - 1
+    } else {
+        from as usize
+    };
+    let to_index = if to == EXIT_BLOCK {
+        blocks.len() - 1
+    } else {
+        to as usize
+    };
+    if blocks[from].succs.contains(&to) {
         return;
     }
-
-    // Add to → preds
-    if let Some(to_block) = blocks.iter_mut().find(|b| b.id == to) {
-        if !to_block.preds.contains(&from) {
-            to_block.preds.push(from);
-        }
-    }
-    // Add from → succs
-    if let Some(from_block) = blocks.iter_mut().find(|b| b.id == from) {
-        if !from_block.succs.contains(&to) {
-            from_block.succs.push(to);
-        }
-    }
+    let from_id = blocks[from].id;
+    blocks[to_index].preds.push(from_id);
+    blocks[from].succs.push(to);
 }
 
 fn is_exit_opcode(op: u8) -> bool {

@@ -2,7 +2,7 @@
 ///
 /// Reuses the existing IR pipeline (CFG → recovery → StmtArena) but renders
 /// Kotlin syntax: val/var, when, is, string templates, ?. and ?: operators.
-use crate::cfg::{builder as cfg_builder, DomTree};
+use crate::cfg::builder as cfg_builder;
 use crate::classfile::attribute::CodeAttribute;
 use crate::classfile::constant_pool::ConstantPool;
 use crate::classfile::constant_pool::CpEntry;
@@ -10,9 +10,8 @@ use crate::classfile::instruction::{InsnKind, Instruction};
 use crate::classfile::member::Method;
 use crate::classfile::opcodes::opc;
 use crate::classfile::ClassFile;
-use crate::codegen::class_writer::build_lambda_bootstrap;
 use crate::codegen::expr_writer::IndentWriter;
-use crate::codegen::render_context::RenderContext;
+use crate::codegen::render_context::RenderContext as JvmRenderContext;
 use crate::ir::expr::*;
 use crate::ir::recovery::recover_with_branch_convergence;
 use crate::ir::stmt::*;
@@ -20,6 +19,11 @@ use crate::ir::StmtArena;
 use crate::kotlin::types::{kotlin_class_name, kotlin_identifier};
 use crate::kotlin::writer::KotlinGroupContext;
 use crate::types::descriptor::MethodDescriptor;
+
+mod expressions;
+mod source;
+pub(crate) use source::resolve_expression as resolve_kotlin_expression;
+use source::KotlinRenderContext as RenderContext;
 
 // ── Public entry point ────────────────────────────────────────────────────
 
@@ -38,22 +42,49 @@ pub fn decompile_kotlin_body_with_bindings(
     parameter_names: &[String],
     dispatch_receiver_label: Option<&str>,
 ) -> Option<String> {
+    let group = KotlinGroupContext::new(std::slice::from_ref(cf));
+    decompile_kotlin_body_in_group(
+        m,
+        cf,
+        indent,
+        parameter_names,
+        dispatch_receiver_label,
+        &group,
+    )
+}
+
+pub(crate) fn decompile_kotlin_body_in_group(
+    m: &Method,
+    cf: &ClassFile,
+    indent: usize,
+    parameter_names: &[String],
+    dispatch_receiver_label: Option<&str>,
+    group: &KotlinGroupContext<'_>,
+) -> Option<String> {
     let original_code = m.code()?;
     let normalized_code = normalize_coroutine_state_machine(m, original_code, cf);
     let is_coroutine_state_machine = normalized_code.is_some();
     let code = normalized_code.as_ref().unwrap_or(original_code);
     let cfg = cfg_builder::build(code);
-    let mut lambda_bootstrap = build_lambda_bootstrap(cf);
-    kotlinize_lambda_bootstrap(cf, &mut lambda_bootstrap);
+    let lambda_bootstrap = group.lambda_bootstrap(cf);
     let mut context =
-        RenderContext::for_method(code, cf, m.is_static(), &m.descriptor, parameter_names);
+        JvmRenderContext::for_method(code, cf, m.is_static(), &m.descriptor, parameter_names);
     if let Some(label) = dispatch_receiver_label {
         context = context.with_dispatch_receiver_label(label);
     }
     let context = context
-        .with_lambda_bootstrap(&lambda_bootstrap)
+        .with_shared_lambda_bootstrap(lambda_bootstrap)
         .with_coroutine_state_machine(is_coroutine_state_machine)
-        .with_cfg_dataflow(&cfg);
+        .with_cfg_entries(&cfg);
+    let context = RenderContext::new(context, group);
+
+    if let Some(result) = expressions::render_expression_method(&context, &cfg, indent) {
+        return Some(result);
+    }
+
+    // Expression trees preserve single evaluation through ?. and ?:. Bodies
+    // with statements need explicit bindings for values crossing branches.
+    let context = context.with_stack_temporaries(&cfg);
 
     // Try to handle simple null-check expression methods first (?.  ?:)
     if let Some(result) = try_render_null_check_method(&context, indent) {
@@ -82,8 +113,7 @@ pub fn decompile_kotlin_body_with_bindings(
         }
     }
 
-    let dom = DomTree::compute(&cfg);
-    let (arena, root) = recover_with_branch_convergence(&cfg, &dom, code);
+    let (arena, root) = recover_with_branch_convergence(&cfg, context.dominators(&cfg), code);
 
     let is_void_or_ctor = m.is_constructor() || m.descriptor.ends_with(")V");
     Some(render_kotlin_method_body(
@@ -223,7 +253,17 @@ pub(super) fn kotlinize_lambda_bootstrap(
     class: &ClassFile,
     bootstraps: &mut std::collections::HashMap<u16, LambdaBootstrap>,
 ) {
-    for bootstrap in bootstraps.values_mut() {
+    let mut order = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut indices = bootstraps.keys().copied().collect::<Vec<_>>();
+    indices.sort_unstable();
+    for index in indices {
+        order_lambda_bootstrap(index, class, bootstraps, &mut visited, &mut order);
+    }
+    for index in order {
+        let Some(bootstrap) = bootstraps.get(&index).cloned() else {
+            continue;
+        };
         let LambdaBootstrap::MethodReference {
             name,
             descriptor,
@@ -239,20 +279,20 @@ pub(super) fn kotlinize_lambda_bootstrap(
         let Some(method) = class
             .methods
             .iter()
-            .find(|method| method.name == *name && method.descriptor == *descriptor)
+            .find(|method| method.name == name && method.descriptor == descriptor)
         else {
             continue;
         };
         let Some(code) = method.code() else {
             continue;
         };
-        let Ok(method_descriptor) = MethodDescriptor::parse(descriptor) else {
+        let Ok(method_descriptor) = MethodDescriptor::parse(&descriptor) else {
             continue;
         };
         let captured = method_descriptor
             .params
             .len()
-            .saturating_sub(*sam_parameter_count);
+            .saturating_sub(sam_parameter_count);
         let lvt = crate::codegen::stmt_writer::lvt_entries(code);
         let mut slot = if method.is_static() { 0 } else { 1 };
         let mut parameter_slots = Vec::new();
@@ -287,7 +327,9 @@ pub(super) fn kotlinize_lambda_bootstrap(
                 }
             })
             .collect::<Vec<_>>();
-        let Some(raw_body) = decompile_kotlin_lambda_method(method, class, &parameter_names) else {
+        let Some(raw_body) =
+            decompile_kotlin_lambda_method(method, class, &parameter_names, bootstraps)
+        else {
             continue;
         };
         let trimmed = raw_body.trim();
@@ -308,30 +350,78 @@ pub(super) fn kotlinize_lambda_bootstrap(
                 format!("__abyss_lambda@ {{ {} ->\n{}\n}}", parameters, body)
             }
         };
-        *bootstrap = LambdaBootstrap::KotlinLambda {
-            body: lambda,
-            capture_count: captured,
-        };
+        bootstraps.insert(
+            index,
+            LambdaBootstrap::KotlinLambda {
+                body: lambda.into(),
+                capture_count: captured,
+            },
+        );
     }
+}
+
+fn order_lambda_bootstrap(
+    index: u16,
+    class: &ClassFile,
+    bootstraps: &std::collections::HashMap<u16, LambdaBootstrap>,
+    visited: &mut std::collections::HashSet<u16>,
+    order: &mut Vec<u16>,
+) {
+    if !visited.insert(index) {
+        return;
+    }
+    if let Some(LambdaBootstrap::MethodReference {
+        name, descriptor, ..
+    }) = bootstraps.get(&index)
+    {
+        if let Some(code) = class
+            .methods
+            .iter()
+            .find(|method| method.name == *name && method.descriptor == *descriptor)
+            .and_then(|method| method.code())
+        {
+            for instruction in &code.instructions {
+                if let InsnKind::InvokeDynamic { index } = instruction.kind {
+                    if let Ok(CpEntry::InvokeDynamic {
+                        bootstrap_attr_index,
+                        ..
+                    }) = class.constant_pool.get(index)
+                    {
+                        order_lambda_bootstrap(
+                            *bootstrap_attr_index,
+                            class,
+                            bootstraps,
+                            visited,
+                            order,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    order.push(index);
 }
 
 fn decompile_kotlin_lambda_method(
     method: &Method,
     class: &ClassFile,
     parameter_names: &[String],
+    bootstraps: &std::collections::HashMap<u16, LambdaBootstrap>,
 ) -> Option<String> {
     let code = method.code()?;
     let cfg = cfg_builder::build(code);
-    let context = RenderContext::for_method(
+    let context = JvmRenderContext::for_method(
         code,
         class,
         method.is_static(),
         &method.descriptor,
         parameter_names,
     )
+    .with_lambda_bootstrap(bootstraps)
     .with_cfg_dataflow(&cfg);
-    let dom = DomTree::compute(&cfg);
-    let (arena, root) = recover_with_branch_convergence(&cfg, &dom, code);
+    let group = KotlinGroupContext::new(std::slice::from_ref(class));
+    let context = RenderContext::new(context, &group);
+    let (arena, root) = recover_with_branch_convergence(&cfg, context.dominators(&cfg), code);
     Some(render_kotlin_method_body(
         &arena,
         root,
@@ -694,7 +784,10 @@ fn normalize_coroutine_state_machine(
 
     let switch_index = code.instructions.iter().position(|instruction| {
         matches!(instruction.kind, InsnKind::TableSwitch { low, high, .. } if low <= 0 && high >= 0)
-    })?;
+    });
+    let Some(switch_index) = switch_index else {
+        return normalize_suspend_unit_tail(code, class);
+    };
     let initial_target = match &code.instructions[switch_index].kind {
         InsnKind::TableSwitch { low, offsets, .. } => {
             let case = usize::try_from(-*low).ok()?;
@@ -707,8 +800,8 @@ fn normalize_coroutine_state_machine(
         .iter()
         .position(|instruction| {
             invocation_member(instruction, class).is_some_and(|member| {
-                member.class_name == "kotlin/coroutines/intrinsics/IntrinsicsKt"
-                    && member.name == "getCOROUTINE_SUSPENDED"
+                member.class_name.as_ref() == "kotlin/coroutines/intrinsics/IntrinsicsKt"
+                    && member.name.as_ref() == "getCOROUTINE_SUSPENDED"
             })
         })?;
     let sentinel_slot = code.instructions[sentinel_invoke + 1..switch_index]
@@ -791,6 +884,66 @@ fn normalize_coroutine_state_machine(
         };
     }
     Some(normalized)
+}
+
+fn normalize_suspend_unit_tail(code: &CodeAttribute, class: &ClassFile) -> Option<CodeAttribute> {
+    let mut normalized = code.clone();
+    let mut recovered = false;
+    for (index, instruction) in code.instructions.iter().enumerate() {
+        let Some(call) = invocation_member(instruction, class) else {
+            continue;
+        };
+        let has_continuation = MethodDescriptor::parse(&call.descriptor)
+            .ok()?
+            .params
+            .iter()
+            .any(|parameter| {
+                parameter.class_name.as_deref() == Some("kotlin/coroutines/Continuation")
+            });
+        if !has_continuation {
+            continue;
+        }
+        let following = code.instructions.get(index + 1..index + 5)?;
+        if following[0].opcode != opc::dup
+            || following[2].opcode != opc::if_acmpne
+            || following[3].opcode != opc::areturn
+        {
+            continue;
+        }
+        let Some(sentinel) = invocation_member(&following[1], class) else {
+            continue;
+        };
+        if sentinel.class_name.as_ref() != "kotlin/coroutines/intrinsics/IntrinsicsKt"
+            || sentinel.name.as_ref() != "getCOROUTINE_SUSPENDED"
+        {
+            continue;
+        }
+        let target = following[2]
+            .kind
+            .branch_targets(following[2].offset, following[2].opcode)
+            .into_iter()
+            .next()?;
+        let end = code
+            .instructions
+            .iter()
+            .position(|instruction| instruction.offset == target)?;
+        if code.instructions[end].opcode != opc::pop {
+            continue;
+        }
+        let returns_unit = code.instructions[end + 1..].iter().any(|instruction| {
+            let InsnKind::Cp { index } = instruction.kind else { return false; };
+            matches!(class.constant_pool.get(index), Ok(CpEntry::Fieldref(field)) if field.class_name.as_ref() == "kotlin/Unit" && field.name.as_ref() == "INSTANCE")
+        });
+        if !returns_unit {
+            continue;
+        }
+        for instruction in &mut normalized.instructions[index + 1..=end] {
+            make_nop(instruction);
+        }
+        normalized.instructions[index + 1].opcode = opc::pop;
+        recovered = true;
+    }
+    recovered.then_some(normalized)
 }
 
 fn merge_coroutine_exception_ranges(
@@ -1296,11 +1449,16 @@ fn try_render_if_expression_method(context: &RenderContext<'_>, indent: usize) -
         .last()
         .map(|s| kt_render_expr(&s.expr))?;
 
+    if !then_result.stmts.is_empty() || !else_result.stmts.is_empty() {
+        return None;
+    }
+
     // Render
     let mut w = IndentWriter::new(4);
     for _ in 0..indent {
         w.indent();
     }
+    kt_emit_stmts(&cond_result.stmts, context, &mut w);
     w.line(&format!(
         "return if ({}) {} else {}",
         cond_str, then_expr, else_expr
@@ -1356,7 +1514,7 @@ fn try_render_when_expression_method(context: &RenderContext<'_>, indent: usize)
 
     // Detect if this is a Kotlin enum when-mapping pattern
     let (subject_str, case_map) =
-        if let Some((subj, map)) = detect_kotlin_enum_when(&switch_expr.expr, context.class) {
+        if let Some((subj, map)) = detect_kotlin_enum_when(&switch_expr.expr, context) {
             (subj, Some(map))
         } else {
             (kt_render_expr(&switch_expr.expr), None)
@@ -1593,12 +1751,99 @@ pub(super) fn kt_render_expr(expr: &Expr) -> String {
 }
 
 fn kt_render_expr_prec(expr: &Expr, parent_prec: u8) -> String {
-    let s = kt_render_expr_inner(expr);
-    let my_prec = expr.precedence();
-    if my_prec > parent_prec {
-        format!("({})", s)
-    } else {
-        s
+    let mut output = String::new();
+    kt_write_expr(expr, parent_prec, &mut output);
+    output
+}
+
+fn kt_write_expr(expr: &Expr, parent_prec: u8, output: &mut String) {
+    let parentheses = expr.precedence() > parent_prec;
+    if parentheses {
+        output.push('(');
+    }
+    match expr {
+        Expr::BinOp(op, left, right) => {
+            if let Some(rendered) = render_nested_three_way_comparison(*op, left, right) {
+                output.push_str(&rendered);
+            } else if matches!(
+                op,
+                BinOp::LCmp | BinOp::FCmpL | BinOp::FCmpG | BinOp::DCmpL | BinOp::DCmpG
+            ) {
+                kt_write_expr(left, 0, output);
+                output.push_str(".compareTo(");
+                kt_write_expr(right, 15, output);
+                output.push(')');
+            } else {
+                kt_write_expr(left, op.precedence(), output);
+                output.push(' ');
+                output.push_str(kotlin_binop_symbol(*op));
+                output.push(' ');
+                kt_write_expr(right, op.precedence(), output);
+            }
+        }
+        Expr::UnOp(op, value) => {
+            output.push_str(op.symbol());
+            kt_write_expr(value, 1, output);
+        }
+        Expr::Cast(kind, ty, value) => {
+            if *kind == CastKind::CheckCast {
+                kt_write_expr(value, 1, output);
+                output.push_str(" as ");
+                output.push_str(&kt_type_name_from_java(ty));
+            } else {
+                kt_write_expr(value, 0, output);
+                output.push('.');
+                output.push_str(kt_cast_method(*kind));
+                output.push_str("()");
+            }
+        }
+        Expr::InstanceOf(value, ty) => {
+            kt_write_expr(value, 6, output);
+            output.push_str(" is ");
+            output.push_str(&kt_type_name_from_java(ty));
+        }
+        Expr::Field {
+            dir: FieldDir::Get,
+            owner,
+            name,
+            object,
+            ..
+        } => {
+            if let Some(object) = object {
+                kt_write_expr(object, 0, output);
+                output.push('.');
+            } else if !owner.is_empty() {
+                output.push_str(&kotlin_class_name(owner));
+                output.push('.');
+            }
+            output.push_str(&kotlin_identifier(name));
+        }
+        Expr::ArrayLength(value) => {
+            kt_write_expr(value, 0, output);
+            output.push_str(".size");
+        }
+        Expr::Assign { lhs, rhs } => {
+            kt_write_expr(lhs, 14, output);
+            output.push_str(" = ");
+            kt_write_expr(rhs, 15, output);
+        }
+        Expr::Coalesce { value, fallback } => {
+            kt_write_expr(value, 12, output);
+            output.push_str(" ?: ");
+            kt_write_expr(fallback, 15, output);
+        }
+        Expr::Throw(value) | Expr::Return(Some(value)) => {
+            output.push_str(if matches!(expr, Expr::Throw(_)) {
+                "throw "
+            } else {
+                "return "
+            });
+            kt_write_expr(value, 15, output);
+        }
+        _ => output.push_str(&kt_render_expr_inner(expr)),
+    }
+    if parentheses {
+        output.push(')');
     }
 }
 
@@ -1606,79 +1851,11 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
     match expr {
         Expr::Null => "null".into(),
         Expr::This(_) => "this".into(),
+        Expr::Name(name) => name.clone(),
 
         Expr::Const(c) => kt_render_const(c),
 
         Expr::LocalVar(lv) => kt_local_var_name(lv),
-
-        Expr::BinOp(op, lhs, rhs) => {
-            if let Some(rendered) = render_nested_three_way_comparison(*op, lhs, rhs) {
-                return rendered;
-            }
-            if matches!(
-                op,
-                BinOp::LCmp | BinOp::FCmpL | BinOp::FCmpG | BinOp::DCmpL | BinOp::DCmpG
-            ) {
-                return format!(
-                    "{}.compareTo({})",
-                    kt_render_expr_prec(lhs, 0),
-                    kt_render_expr(rhs)
-                );
-            }
-            let prec = op.precedence();
-            format!(
-                "{} {} {}",
-                kt_render_expr_prec(lhs, prec),
-                kotlin_binop_symbol(*op),
-                kt_render_expr_prec(rhs, prec)
-            )
-        }
-
-        Expr::UnOp(op, operand) => {
-            format!("{}{}", op.symbol(), kt_render_expr_prec(operand, 1))
-        }
-
-        Expr::Cast(kind, ty, inner) => {
-            match kind {
-                CastKind::CheckCast => {
-                    // Kotlin uses "as" for casts
-                    format!(
-                        "{} as {}",
-                        kt_render_expr_prec(inner, 1),
-                        kt_type_name_from_java(ty)
-                    )
-                }
-                _ => {
-                    // Primitive conversions: use .toInt(), .toLong(), etc.
-                    let method = kt_cast_method(*kind);
-                    format!("{}.{}()", kt_render_expr_prec(inner, 0), method)
-                }
-            }
-        }
-
-        // Kotlin uses "is" instead of "instanceof"
-        Expr::InstanceOf(obj, ty) => {
-            format!(
-                "{} is {}",
-                kt_render_expr_prec(obj, 6),
-                kt_type_name_from_java(ty)
-            )
-        }
-
-        Expr::Field {
-            dir: FieldDir::Get,
-            owner,
-            name,
-            object,
-            ..
-        } => match object {
-            Some(obj) => format!(
-                "{}.{}",
-                kt_render_expr_prec(obj, 0),
-                kotlin_identifier(name)
-            ),
-            None => format!("{}.{}", kotlin_class_name(owner), kotlin_identifier(name)),
-        },
 
         Expr::Field {
             dir: FieldDir::Put,
@@ -1704,6 +1881,7 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
                     kt_render_expr_prec(obj, 0),
                     kotlin_identifier(name)
                 ),
+                None if owner.is_empty() => kotlin_identifier(name),
                 None => format!("{}.{}", kotlin_class_name(owner), kotlin_identifier(name)),
             };
             let rhs = value
@@ -1737,7 +1915,7 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
             // Lambda support
             if let Some(lambda) = lambda_body {
                 return match lambda {
-                    crate::ir::LambdaBootstrap::Lambda(body) => body.clone(),
+                    crate::ir::LambdaBootstrap::Lambda(body) => body.to_string(),
                     crate::ir::LambdaBootstrap::KotlinLambda {
                         body,
                         capture_count,
@@ -1792,10 +1970,6 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
                 kt_render_expr(index),
                 kt_render_expr(value)
             )
-        }
-
-        Expr::ArrayLength(arr) => {
-            format!("{}.size", kt_render_expr_prec(arr, 0))
         }
 
         Expr::NewArray {
@@ -1866,11 +2040,18 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
             descriptor,
         } => {
             let args_str = kt_render_constructor_args(descriptor, args).join(", ");
-            format!("{}({})", kotlin_class_name(class_name), args_str)
-        }
-
-        Expr::Assign { lhs, rhs } => {
-            format!("{} = {}", kt_render_expr_prec(lhs, 14), kt_render_expr(rhs))
+            let type_arguments = if class_name == "java/util/ArrayList"
+                && (args.is_empty() || descriptor == "(I)V")
+            {
+                "<Any?>"
+            } else {
+                ""
+            };
+            format!(
+                "{}{type_arguments}({})",
+                kotlin_class_name(class_name),
+                args_str
+            )
         }
 
         Expr::IInc { slot, delta, name } => {
@@ -1889,9 +2070,6 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
 
         Expr::Monitor { .. } => String::new(),
 
-        Expr::Throw(exc) => format!("throw {}", kt_render_expr(exc)),
-
-        Expr::Return(Some(val)) => format!("return {}", kt_render_expr(val)),
         Expr::Return(None) => "return".into(),
 
         Expr::Ternary {
@@ -1899,6 +2077,13 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
             then_expr,
             else_expr,
         } => {
+            if let TernaryCondition::Expression(condition) = cond {
+                if let Some(rendered) =
+                    expressions::render_null_expression(condition, then_expr, else_expr)
+                {
+                    return rendered;
+                }
+            }
             let cond = match cond {
                 TernaryCondition::Rendered(cond) => cond.clone(),
                 TernaryCondition::Expression(cond) => kt_render_expr(cond),
@@ -1906,7 +2091,7 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
             format!(
                 "if ({}) {} else {}",
                 cond,
-                kt_render_expr(then_expr),
+                kt_render_expr_prec(then_expr, 12),
                 kt_render_expr(else_expr)
             )
         }
@@ -1930,6 +2115,7 @@ fn kt_render_expr_inner(expr: &Expr) -> String {
         }
 
         Expr::Opaque { opcode, offset } => format!("/* opaque 0x{:02x} @{} */", opcode, offset),
+        _ => unreachable!("recursive expression is written directly"),
     }
 }
 
@@ -2158,6 +2344,16 @@ fn kt_type_name_from_java(ty: &crate::types::java_type::JavaType) -> String {
         "void" => "Unit".into(),
         "null" => "Any".into(),
         "java.lang.Object" | "Object" => "Any".into(),
+        "java.lang.Character" => "Char".into(),
+        "java.lang.Integer" => "Int".into(),
+        "java.lang.Long" => "Long".into(),
+        "java.lang.Boolean" => "Boolean".into(),
+        "java.lang.Iterable" => "Iterable<*>".into(),
+        "java.util.Iterator" => "Iterator<*>".into(),
+        "java.util.Collection" => "Collection<*>".into(),
+        "java.util.List" => "List<*>".into(),
+        "java.util.Set" => "Set<*>".into(),
+        "java.util.Map" => "Map<*, *>".into(),
         _ => ty
             .class_name
             .as_deref()
@@ -2222,7 +2418,15 @@ fn kt_render_invoke(
         .collect();
     let args_str = visible_args
         .iter()
-        .map(|arg| kt_render_expr(arg))
+        .enumerate()
+        .map(|(index, arg)| {
+            if descriptor_params.get(index) == Some(&crate::types::java_type::JavaType::CHAR) {
+                if let Some(value) = int_constant(arg) {
+                    return render_kotlin_char_literal(value);
+                }
+            }
+            kt_render_expr(arg)
+        })
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -2238,6 +2442,12 @@ fn kt_render_invoke(
         ("java/io/PrintStream", "print") => format!("print({})", args_str),
         // Suppress Kotlin compiler null-check intrinsics
         ("kotlin/jvm/internal/Intrinsics", "checkNotNullParameter") => String::new(),
+        ("kotlin/jvm/internal/Intrinsics", "reifiedOperationMarker") => String::new(),
+        ("kotlin/jvm/internal/Intrinsics", "areEqual") => format!(
+            "{} == {}",
+            kt_render_expr_prec(&args[0], 7),
+            kt_render_expr_prec(&args[1], 7)
+        ),
         ("kotlin/jvm/internal/Intrinsics", "checkNotNullExpressionValue") => {
             // Return just the first argument (the checked expression)
             args.first().map(kt_render_expr).unwrap_or_default()
@@ -2295,6 +2505,46 @@ fn kt_render_invoke(
                 format!("\"\".\"{}\".length", name)
             }
         }
+        ("java/lang/String" | "java/lang/StringBuilder" | "java/lang/CharSequence", "charAt") => {
+            format!("{}[{}]", kt_render_expr_prec(object.unwrap(), 0), args_str)
+        }
+        ("java/lang/String", "valueOf") => {
+            format!("{}.toString()", kt_render_expr_prec(&args[0], 0))
+        }
+        (
+            "java/lang/Number",
+            "intValue" | "longValue" | "floatValue" | "doubleValue" | "shortValue" | "byteValue",
+        ) => {
+            let conversion = match name {
+                "intValue" => "toInt",
+                "longValue" => "toLong",
+                "floatValue" => "toFloat",
+                "doubleValue" => "toDouble",
+                "shortValue" => "toShort",
+                _ => "toByte",
+            };
+            format!("{}.{conversion}()", kt_render_expr_prec(object.unwrap(), 0))
+        }
+        ("java/lang/Character", "valueOf") => args_str,
+        ("java/lang/Character", "charValue") => kt_render_expr_prec(object.unwrap(), 0),
+        (
+            "kotlin/collections/CollectionsKt" | "kotlin/collections/CollectionsKt__CollectionsKt",
+            "listOf" | "emptyList" | "arrayListOf" | "mutableListOf",
+        ) => {
+            if name == "emptyList" && args.is_empty() {
+                return "emptyList<Nothing>()".into();
+            }
+            let spread = if descriptor_params.len() == 1 && descriptor_params[0].array_dim > 0 {
+                "*"
+            } else {
+                ""
+            };
+            format!("{name}({spread}{args_str})")
+        }
+        (
+            "kotlin/collections/CollectionsKt",
+            "first" | "firstOrNull" | "last" | "lastOrNull" | "single" | "singleOrNull",
+        ) if args.len() == 1 => format!("{}.{name}()", kt_render_expr_prec(&args[0], 0)),
         ("java/lang/String", "equals") => {
             if let Some(obj) = object {
                 format!("{} == {}", kt_render_expr_prec(obj, 7), args_str)
@@ -2377,6 +2627,9 @@ fn kt_render_invoke(
                 }
             }
             match (kind, object) {
+                (_, None) if owner.is_empty() => {
+                    format!("{}({})", kotlin_identifier(name), args_str)
+                }
                 (InvokeKind::Static, _) => format!(
                     "{}.{}({})",
                     kotlin_class_name(owner),
@@ -2848,6 +3101,7 @@ fn try_detect_destructuring(
 
     // Count consecutive componentN() calls on the same source
     let mut names = Vec::new();
+    let mut slots = Vec::new();
     let mut count = 0;
     for (idx, stmt) in stmts.iter().enumerate() {
         let expected_n = idx + 1;
@@ -2857,7 +3111,7 @@ fn try_detect_destructuring(
                     // Get the variable name
                     if let Expr::LocalVar(lv) = lhs.as_ref() {
                         let name = if let Some(entry) = lvt.iter().find(|e| e.slot == lv.slot) {
-                            declared.insert(lv.slot);
+                            slots.push(lv.slot);
                             kotlin_identifier(&entry.name)
                         } else {
                             format!("var{}", lv.slot)
@@ -2873,6 +3127,7 @@ fn try_detect_destructuring(
     }
 
     if count >= 2 {
+        declared.extend(slots);
         let destructured = format!("val ({}) = {}", names.join(", "), source_expr);
         Some((destructured, count))
     } else {
@@ -2952,6 +3207,9 @@ fn kt_render_expr_concat_with_loops(
     expr: &Expr,
     completed: &[crate::codegen::render_context::ValueProducingLoop],
 ) -> String {
+    if completed.is_empty() {
+        return kt_render_expr_concat(expr);
+    }
     let rewritten = rewrite_value_producing_loop_expr(expr, completed);
     kt_render_expr_concat(&rewritten)
 }
@@ -3346,7 +3604,7 @@ mod tests {
         };
         let converted = Expr::Cast(CastKind::I2F, JavaType::FLOAT, Box::new(boxed_value));
 
-        assert_eq!(kt_render_expr(&converted), "(value as Integer).toFloat()");
+        assert_eq!(kt_render_expr(&converted), "(value as Int).toFloat()");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::types::java_type::JavaType;
 // ── SlotInfo ─────────────────────────────────────────────────────────────
 
 /// A typed slot on the operand stack.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SlotInfo {
     pub expr: Expr,
     pub ty: JavaType,
@@ -73,6 +73,8 @@ pub struct SimulationContext<'a> {
     pub return_type: Option<&'a JavaType>,
     pub concat_recipes: &'a std::collections::HashMap<u16, String>,
     pub lambda_bootstrap: &'a std::collections::HashMap<u16, LambdaBootstrap>,
+    /// Bind duplicated values that survive a branch to one source local.
+    pub stack_temporaries: &'a std::collections::HashMap<u32, LocalVarExpr>,
 }
 
 #[derive(Debug, Clone)]
@@ -384,21 +386,54 @@ impl LocalVars {
         let ty = self.get_ty(slot);
         self.set(slot, ty, name);
     }
+}
 
-    fn refresh_scoped_names(&mut self, scopes: &[LocalScope], offset: u32) {
-        let slots = scopes
+/// Debug bindings change only at scope boundaries, not at every instruction.
+/// The ordering also handles overlapping ranges for a reused JVM slot.
+struct ScopedNames<'a> {
+    scopes: &'a [LocalScope],
+    boundaries: Vec<(u32, u16)>,
+    next: usize,
+    initialized: bool,
+}
+
+impl<'a> ScopedNames<'a> {
+    fn new(scopes: &'a [LocalScope]) -> Self {
+        let mut boundaries = scopes
             .iter()
-            .map(|scope| scope.slot)
-            .collect::<std::collections::HashSet<_>>();
-        for slot in slots {
-            let name = scopes
+            .flat_map(|scope| [(scope.start_pc, scope.slot), (scope.end_pc, scope.slot)])
+            .collect::<Vec<_>>();
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        Self {
+            scopes,
+            boundaries,
+            next: 0,
+            initialized: false,
+        }
+    }
+
+    fn advance(&mut self, locals: &mut LocalVars, offset: u32) {
+        if !self.initialized {
+            for scope in self.scopes {
+                locals.set_name(scope.slot, None);
+            }
+            self.initialized = true;
+        }
+        while let Some(&(boundary, slot)) = self.boundaries.get(self.next) {
+            if boundary > offset {
+                break;
+            }
+            let name = self
+                .scopes
                 .iter()
                 .filter(|scope| {
                     scope.slot == slot && scope.start_pc <= offset && offset < scope.end_pc
                 })
                 .max_by_key(|scope| scope.start_pc)
                 .map(|scope| scope.name.clone());
-            self.set_name(slot, name);
+            locals.set_name(slot, name);
+            self.next += 1;
         }
     }
 }
@@ -430,6 +465,7 @@ pub fn simulate_block(
         return_type: None,
         concat_recipes: &empty_concat,
         lambda_bootstrap: &empty_lambda,
+        stack_temporaries: &std::collections::HashMap::new(),
     };
     simulate_block_with_context(instructions, pool, initial_stack, &context)
 }
@@ -449,6 +485,7 @@ pub fn simulate_block_with_context(
     let mut locals = LocalVars::new();
     let mut stmts: Vec<Expr> = Vec::new();
     let mut local_assignments: Vec<(u16, Expr, JavaType)> = Vec::new();
+    let mut scoped_names = ScopedNames::new(context.local_scopes);
 
     // Seed slot 0 for instance methods
     if !context.is_static {
@@ -471,7 +508,7 @@ pub fn simulate_block_with_context(
         } else {
             insn.offset
         };
-        locals.refresh_scoped_names(context.local_scopes, name_offset);
+        scoped_names.advance(&mut locals, name_offset);
         stack.begin_instruction(insn);
         step(
             insn,
@@ -721,7 +758,35 @@ fn step(
             }
         }
         pop2 => stack.pop2_values(),
-        dup => stack.dup(),
+        dup => {
+            if let Some(temporary) = context.stack_temporaries.get(&insn.offset) {
+                if stack.slots.last().is_some_and(|value| {
+                    !matches!(
+                        value.expr,
+                        Expr::Const(_)
+                            | Expr::Null
+                            | Expr::This(_)
+                            | Expr::LocalVar(_)
+                            | Expr::Name(_)
+                    )
+                }) {
+                    let value = stack.pop().unwrap();
+                    let local = LocalVarExpr {
+                        ty: value.ty.clone(),
+                        ..temporary.clone()
+                    };
+                    let target = Expr::LocalVar(local.clone());
+                    stmts.push(Expr::Assign {
+                        lhs: Box::new(target.clone()),
+                        rhs: Box::new(value.expr.clone()),
+                    });
+                    local_assignments.push((local.slot, value.expr, value.ty.clone()));
+                    locals.set(local.slot, local.ty, local.name);
+                    stack.push(target, value.ty);
+                }
+            }
+            stack.dup();
+        }
         dup_x1 => stack.dup_x1(),
         dup_x2 => stack.dup_x2(),
         dup2 => stack.dup2(),
@@ -1221,9 +1286,9 @@ fn lift_field(
     };
     let (owner, name, descriptor) = match pool.get(index) {
         Ok(CpEntry::Fieldref(mr)) => (
-            mr.class_name.clone(),
-            mr.name.clone(),
-            mr.descriptor.clone(),
+            mr.class_name.to_string(),
+            mr.name.to_string(),
+            mr.descriptor.to_string(),
         ),
         _ => return,
     };
@@ -1288,7 +1353,7 @@ fn lift_invoke(
         _ => return,
     };
     let mr = match pool.get(index) {
-        Ok(CpEntry::Methodref(mr)) | Ok(CpEntry::InterfaceMethodref(mr)) => mr.clone(),
+        Ok(CpEntry::Methodref(mr)) | Ok(CpEntry::InterfaceMethodref(mr)) => mr,
         _ => return,
     };
 
@@ -1312,7 +1377,7 @@ fn lift_invoke(
     args.reverse();
 
     // For <init> calls, pop the receiver and try to merge with a pending `new`.
-    if mr.name == "<init>" {
+    if mr.name.as_ref() == "<init>" {
         let receiver = stack.pop_expr();
 
         match receiver {
@@ -1327,30 +1392,31 @@ fn lift_invoke(
                 let completed = Expr::New {
                     class_name,
                     args,
-                    descriptor: mr.descriptor,
+                    descriptor: mr.descriptor.to_string(),
                 };
                 // Push the initialised object reference back; whoever stores
                 // it (astore / putfield / etc.) will consume it from the stack.
-                let obj_ty = JavaType::object(&mr.class_name);
+                let obj_ty = JavaType::object(mr.class_name.as_ref());
                 stack.push(completed, obj_ty);
             }
 
             // ── super() / this() constructor chain call ───────────────
             Expr::LocalVar(ref lv) if lv.slot == 0 => {
-                let call_name = if mr.class_name == this_class {
+                let call_name = if mr.class_name.as_ref() == this_class {
                     "this"
                 } else {
                     "super"
                 };
                 // Only emit if this isn't a plain Object.<init>() with no args
                 // (the implicit default-constructor super call that adds no info).
-                let is_trivial_object_init = mr.class_name == "java/lang/Object" && args.is_empty();
+                let is_trivial_object_init =
+                    mr.class_name.as_ref() == "java/lang/Object" && args.is_empty();
                 if !is_trivial_object_init {
                     stmts.push(Expr::Invoke {
                         kind: InvokeKind::Special,
-                        owner: mr.class_name,
+                        owner: mr.class_name.to_string(),
                         name: call_name.into(),
-                        descriptor: mr.descriptor,
+                        descriptor: mr.descriptor.to_string(),
                         object: None,
                         args,
                     });
@@ -1361,9 +1427,9 @@ fn lift_invoke(
             other => {
                 stmts.push(Expr::Invoke {
                     kind: InvokeKind::Special,
-                    owner: mr.class_name,
-                    name: mr.name,
-                    descriptor: mr.descriptor,
+                    owner: mr.class_name.to_string(),
+                    name: mr.name.to_string(),
+                    descriptor: mr.descriptor.to_string(),
                     object: Some(Box::new(other)),
                     args,
                 });
@@ -1381,9 +1447,9 @@ fn lift_invoke(
     let ret_ty = md.return_type.clone();
     let expr = Expr::Invoke {
         kind,
-        owner: mr.class_name,
-        name: mr.name,
-        descriptor: mr.descriptor,
+        owner: mr.class_name.to_string(),
+        name: mr.name.to_string(),
+        descriptor: mr.descriptor.to_string(),
         object,
         args,
     };
@@ -1408,7 +1474,11 @@ fn lift_invokedynamic(
                 bootstrap_attr_index,
                 name,
                 descriptor,
-            }) => (*bootstrap_attr_index, name.clone(), descriptor.clone()),
+            }) => (
+                *bootstrap_attr_index,
+                name.to_string(),
+                descriptor.to_string(),
+            ),
             _ => return,
         },
         _ => return,

@@ -4,6 +4,7 @@
 /// Nodes are heap-allocated via `Box` since expressions form trees,
 /// not DAGs, at this stage.
 use crate::types::java_type::JavaType;
+use std::sync::Arc;
 
 // ── ExprId ────────────────────────────────────────────────────────────────
 pub type ExprId = u32;
@@ -137,10 +138,13 @@ pub enum InvokeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LambdaBootstrap {
     /// A synthetic `lambda$...` implementation rendered as a lambda expression.
-    Lambda(String),
+    Lambda(Arc<str>),
     /// A Kotlin synthetic implementation whose leading JVM parameters are
     /// captures supplied by the invokedynamic call site.
-    KotlinLambda { body: String, capture_count: usize },
+    KotlinLambda {
+        body: Arc<str>,
+        capture_count: usize,
+    },
     /// A direct method/constructor reference. The call-site arguments contain
     /// the receiver for bound instance references.
     MethodReference {
@@ -160,7 +164,7 @@ pub enum FieldDir {
 }
 
 // ── NewKind ───────────────────────────────────────────────────────────────
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewKind {
     Object,                       // new Foo(...)
     PrimitiveArray { atype: u8 }, // new int[n]
@@ -168,7 +172,7 @@ pub enum NewKind {
     MultiArray { dims: u8 },      // new Foo[a][b][c]
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TernaryCondition {
     Rendered(String),
     Expression(Box<Expr>),
@@ -186,7 +190,7 @@ impl From<String> for TernaryCondition {
 ///
 /// Sub-expressions are heap-allocated (`Box<Expr>`).  This avoids the need
 /// for an arena while keeping the tree owned and self-contained.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     // ── leaves ────────────────────────────────────────────────────────
     /// Integer / long / float / double / string / class literal constant.
@@ -197,6 +201,8 @@ pub enum Expr {
     Null,
     /// `this` reference (slot 0 in instance methods).
     This(String), // binary class name
+    /// A resolved source symbol, such as a named object or qualified member.
+    Name(String),
 
     // ── arithmetic / logical ──────────────────────────────────────────
     BinOp(BinOp, Box<Expr>, Box<Expr>),
@@ -216,6 +222,11 @@ pub enum Expr {
         cond: TernaryCondition,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
+    },
+    /// Evaluate a nullable value once, using the fallback only when it is null.
+    Coalesce {
+        value: Box<Expr>,
+        fallback: Box<Expr>,
     },
     /// A value-producing JVM tableswitch/lookupswitch.
     SwitchExpression {
@@ -319,15 +330,202 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Visit children before their parent without copying the expression tree.
+    pub fn visit(&self, visitor: &mut impl FnMut(&Expr)) {
+        match self {
+            Self::BinOp(_, left, right)
+            | Self::Assign {
+                lhs: left,
+                rhs: right,
+            }
+            | Self::Coalesce {
+                value: left,
+                fallback: right,
+            } => {
+                left.visit(visitor);
+                right.visit(visitor);
+            }
+            Self::UnOp(_, value)
+            | Self::Cast(_, _, value)
+            | Self::InstanceOf(value, _)
+            | Self::ArrayLength(value)
+            | Self::Throw(value)
+            | Self::Monitor { object: value, .. } => value.visit(visitor),
+            Self::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                if let TernaryCondition::Expression(cond) = cond {
+                    cond.visit(visitor);
+                }
+                then_expr.visit(visitor);
+                else_expr.visit(visitor);
+            }
+            Self::SwitchExpression { selector, arms } => {
+                selector.visit(visitor);
+                for (_, value) in arms {
+                    value.visit(visitor);
+                }
+            }
+            Self::Field { object, value, .. } => {
+                for value in object.iter().chain(value.iter()) {
+                    value.visit(visitor);
+                }
+            }
+            Self::Invoke { object, args, .. } => {
+                if let Some(object) = object {
+                    object.visit(visitor);
+                }
+                for arg in args {
+                    arg.visit(visitor);
+                }
+            }
+            Self::InvokeDynamic { args, .. } | Self::New { args, .. } => {
+                for arg in args {
+                    arg.visit(visitor);
+                }
+            }
+            Self::ArrayLoad { array, index, .. } => {
+                array.visit(visitor);
+                index.visit(visitor);
+            }
+            Self::ArrayStore {
+                array,
+                index,
+                value,
+            } => {
+                array.visit(visitor);
+                index.visit(visitor);
+                value.visit(visitor);
+            }
+            Self::NewArray {
+                dimensions,
+                initializer,
+                ..
+            } => {
+                for value in dimensions.iter().chain(initializer.iter().flatten()) {
+                    value.visit(visitor);
+                }
+            }
+            Self::Return(Some(value)) => value.visit(visitor),
+            Self::Const(_)
+            | Self::LocalVar(_)
+            | Self::Null
+            | Self::This(_)
+            | Self::Name(_)
+            | Self::IInc { .. }
+            | Self::Return(None)
+            | Self::Opaque { .. } => {}
+        }
+        visitor(self);
+    }
+
+    /// Rewrite children before their parent, preserving expression structure.
+    pub fn visit_mut(&mut self, visitor: &mut impl FnMut(&mut Expr)) {
+        match self {
+            Self::BinOp(_, left, right)
+            | Self::Assign {
+                lhs: left,
+                rhs: right,
+            }
+            | Self::Coalesce {
+                value: left,
+                fallback: right,
+            } => {
+                left.visit_mut(visitor);
+                right.visit_mut(visitor);
+            }
+            Self::UnOp(_, value)
+            | Self::Cast(_, _, value)
+            | Self::InstanceOf(value, _)
+            | Self::ArrayLength(value)
+            | Self::Throw(value)
+            | Self::Monitor { object: value, .. } => {
+                value.visit_mut(visitor);
+            }
+            Self::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                if let TernaryCondition::Expression(cond) = cond {
+                    cond.visit_mut(visitor);
+                }
+                then_expr.visit_mut(visitor);
+                else_expr.visit_mut(visitor);
+            }
+            Self::SwitchExpression { selector, arms } => {
+                selector.visit_mut(visitor);
+                for (_, value) in arms {
+                    value.visit_mut(visitor);
+                }
+            }
+            Self::Field { object, value, .. } => {
+                for value in object.iter_mut().chain(value.iter_mut()) {
+                    value.visit_mut(visitor);
+                }
+            }
+            Self::Invoke { object, args, .. } => {
+                if let Some(object) = object {
+                    object.visit_mut(visitor);
+                }
+                for arg in args {
+                    arg.visit_mut(visitor);
+                }
+            }
+            Self::InvokeDynamic { args, .. } | Self::New { args, .. } => {
+                for arg in args {
+                    arg.visit_mut(visitor);
+                }
+            }
+            Self::ArrayLoad { array, index, .. } => {
+                array.visit_mut(visitor);
+                index.visit_mut(visitor);
+            }
+            Self::ArrayStore {
+                array,
+                index,
+                value,
+            } => {
+                array.visit_mut(visitor);
+                index.visit_mut(visitor);
+                value.visit_mut(visitor);
+            }
+            Self::NewArray {
+                dimensions,
+                initializer,
+                ..
+            } => {
+                for value in dimensions
+                    .iter_mut()
+                    .chain(initializer.iter_mut().flatten())
+                {
+                    value.visit_mut(visitor);
+                }
+            }
+            Self::Return(Some(value)) => value.visit_mut(visitor),
+            Self::Const(_)
+            | Self::LocalVar(_)
+            | Self::Null
+            | Self::This(_)
+            | Self::Name(_)
+            | Self::IInc { .. }
+            | Self::Return(None)
+            | Self::Opaque { .. } => {}
+        }
+        visitor(self);
+    }
+
     /// Java precedence for parenthesisation decisions.
     pub fn precedence(&self) -> u8 {
         match self {
-            Expr::Const(_) | Expr::LocalVar(_) | Expr::Null | Expr::This(_) => 0,
+            Expr::Const(_) | Expr::LocalVar(_) | Expr::Null | Expr::This(_) | Expr::Name(_) => 0,
             Expr::UnOp(_, _) => 1,
             Expr::BinOp(op, _, _) => op.precedence(),
             Expr::Cast(_, _, _) => 1,
             Expr::InstanceOf(_, _) => 6,
-            Expr::Ternary { .. } | Expr::SwitchExpression { .. } => 13,
+            Expr::Ternary { .. } | Expr::SwitchExpression { .. } | Expr::Coalesce { .. } => 13,
             Expr::Invoke { .. } | Expr::Field { .. } => 0,
             Expr::New { .. } | Expr::NewArray { .. } => 0,
             Expr::Assign { .. } => 14,
@@ -359,7 +557,7 @@ impl Expr {
 
 // ── ConstExpr ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstExpr {
     pub value: ConstValue,
     pub ty: JavaType,
@@ -371,14 +569,33 @@ pub enum ConstValue {
     Long(i64),
     Float(f32),
     Double(f64),
-    StringRef(String),
-    ClassRef(String), // "Foo.class"
+    StringRef(Arc<str>),
+    ClassRef(Arc<str>), // "Foo.class"
     Null,
 }
 
+// IR equality must be reflexive for dataflow convergence. JVM floating-point
+// constants also distinguish signed zero and preserve NaN payloads.
+impl PartialEq for ConstValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(left), Self::Int(right)) => left == right,
+            (Self::Long(left), Self::Long(right)) => left == right,
+            (Self::Float(left), Self::Float(right)) => left.to_bits() == right.to_bits(),
+            (Self::Double(left), Self::Double(right)) => left.to_bits() == right.to_bits(),
+            (Self::StringRef(left), Self::StringRef(right))
+            | (Self::ClassRef(left), Self::ClassRef(right)) => left == right,
+            (Self::Null, Self::Null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ConstValue {}
+
 // ── LocalVarExpr ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalVarExpr {
     /// JVM local-variable slot index.
     pub slot: u16,

@@ -5,7 +5,7 @@
 /// (Phase 6): it captures loop/branch/exception nesting without caring about
 /// individual expressions (those are handled in Phase 5).
 use crate::cfg::block::BlockId;
-use crate::classfile::instruction::Instruction;
+use crate::classfile::instruction::InstructionSlice;
 
 // ── StmtId ─────────────────────────────────────────────────────────────────
 
@@ -86,7 +86,7 @@ pub enum Stmt {
 #[derive(Debug, Clone)]
 pub struct BlockStmt {
     pub block_id: BlockId,
-    pub instructions: Vec<Instruction>,
+    pub instructions: InstructionSlice,
     /// Successor hint: resolved after structuring.
     pub succs: Vec<BlockId>,
 }
@@ -106,7 +106,7 @@ pub struct IfStmt {
     pub cond_block: BlockId,
     /// The instructions of the condition block — stored here so the writer
     /// doesn't have to search the entire method for the right branch.
-    pub cond_insns: Vec<Instruction>,
+    pub cond_insns: InstructionSlice,
     /// True-branch body (`None` if the condition was negated and only the
     /// fall-through path exists).
     pub then_branch: StmtId,
@@ -135,7 +135,7 @@ pub struct LoopStmt {
     pub post_block: Option<BlockId>,
     /// Instructions of the condition block (header for while, tail for do-while).
     /// Stored here so the writer can simulate exactly the right instructions.
-    pub cond_insns: Vec<Instruction>,
+    pub cond_insns: InstructionSlice,
     /// True when the printed condition is the negation of the branch opcode's
     /// predicate — i.e. the conditional branch *leaves* the loop and control
     /// stays in the loop on fall-through.  False when the branch is a back-edge
@@ -146,7 +146,7 @@ pub struct LoopStmt {
 #[derive(Debug, Clone)]
 pub struct BreakIfStmt {
     pub cond_block: BlockId,
-    pub cond_insns: Vec<Instruction>,
+    pub cond_insns: InstructionSlice,
     /// True when the fall-through edge exits and the branch predicate must be inverted.
     pub negated: bool,
 }
@@ -157,7 +157,7 @@ pub struct BreakIfStmt {
 pub struct SwitchStmt {
     /// Block containing the tableswitch / lookupswitch instruction.
     pub switch_block: BlockId,
-    pub switch_insns: Vec<Instruction>,
+    pub switch_insns: InstructionSlice,
     pub arms: Vec<CaseArm>,
     /// Block after the switch (post-dominator).
     pub post_block: Option<BlockId>,

@@ -78,6 +78,7 @@ mod stack_sim_tests {
             return_type: None,
             concat_recipes: &concat,
             lambda_bootstrap: &lambdas,
+            stack_temporaries: &std::collections::HashMap::new(),
         };
         let result = simulate_block_with_context(
             &[

@@ -166,7 +166,8 @@ mod recovery_tests {
                     wide: false,
                     kind: InsnKind::NoOperand,
                 }, // return
-            ],
+            ]
+            .into(),
             exception_table: vec![],
             attributes: vec![],
         };
@@ -214,7 +215,8 @@ mod recovery_tests {
                     wide: false,
                     kind: InsnKind::NoOperand,
                 },
-            ],
+            ]
+            .into(),
             exception_table: vec![],
             attributes: vec![],
         };
@@ -264,7 +266,8 @@ mod recovery_tests {
                 instruction(9, 0x00, InsnKind::NoOperand),
                 instruction(10, 0xb1, InsnKind::NoOperand),
                 instruction(12, 0xb1, InsnKind::NoOperand),
-            ],
+            ]
+            .into(),
             exception_table: vec![],
             attributes: vec![],
         };
@@ -380,7 +383,8 @@ mod recovery_tests {
                     wide: false,
                     kind: InsnKind::NoOperand,
                 },
-            ],
+            ]
+            .into(),
             exception_table: vec![],
             attributes: vec![],
         };
@@ -426,7 +430,8 @@ mod recovery_tests {
                 instruction(5, 0xa7, InsnKind::Branch { offset: 4 }),
                 instruction(8, 0x4c, InsnKind::NoOperand),
                 instruction(9, 0xb1, InsnKind::NoOperand),
-            ],
+            ]
+            .into(),
             exception_table: vec![
                 ExceptionHandler {
                     start_pc: 0,

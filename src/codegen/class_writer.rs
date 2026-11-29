@@ -16,6 +16,7 @@ use crate::types::signature::{
     parse_class_signature, parse_field_signature, parse_method_signature, GenericType,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 // ── Annotation rendering ──────────────────────────────────────────────────
 
@@ -110,9 +111,9 @@ fn collect_imports(cf: &ClassFile) -> BTreeSet<String> {
 
     for entry in cf.constant_pool.entries() {
         let name = match entry {
-            CpEntry::Class(n) => n.as_str(),
+            CpEntry::Class(n) => n.as_ref(),
             CpEntry::Fieldref(mr) | CpEntry::Methodref(mr) | CpEntry::InterfaceMethodref(mr) => {
-                mr.class_name.as_str()
+                mr.class_name.as_ref()
             }
             _ => continue,
         };
@@ -222,7 +223,7 @@ fn collect_annotation_imports(
 /// Render a full class file to Java source code.
 pub fn render_class(cf: &ClassFile) -> String {
     let mut w = IndentWriter::new(4);
-    let lambda_bootstrap = build_lambda_bootstrap(cf);
+    let lambda_bootstrap = Arc::new(build_lambda_bootstrap(cf));
 
     // ── package declaration ────────────────────────────────────────────
     let this = &cf.this_class;
@@ -319,7 +320,8 @@ pub(crate) fn build_lambda_bootstrap(cf: &ClassFile) -> HashMap<u16, LambdaBoots
             Ok(CpEntry::MethodHandle { reference, .. }) => match reference.as_ref() {
                 CpEntry::Methodref(mr) | CpEntry::InterfaceMethodref(mr) => {
                     mr.class_name.contains("LambdaMetafactory")
-                        && (mr.name == "metafactory" || mr.name == "altMetafactory")
+                        && (mr.name.as_ref() == "metafactory"
+                            || mr.name.as_ref() == "altMetafactory")
                 }
                 _ => false,
             },
@@ -359,9 +361,9 @@ pub(crate) fn build_lambda_bootstrap(cf: &ClassFile) -> HashMap<u16, LambdaBoots
                 }) => match reference.as_ref() {
                     CpEntry::Methodref(mr) | CpEntry::InterfaceMethodref(mr) => (
                         *reference_kind,
-                        mr.class_name.clone(),
-                        mr.name.clone(),
-                        mr.descriptor.clone(),
+                        mr.class_name.to_string(),
+                        mr.name.to_string(),
+                        mr.descriptor.to_string(),
                     ),
                     _ => continue,
                 },
@@ -435,7 +437,10 @@ pub(crate) fn build_lambda_bootstrap(cf: &ClassFile) -> HashMap<u16, LambdaBoots
                 let expr = expr.trim_start_matches("return ").trim();
                 format!("({}) -> {}", params_str, expr)
             };
-            bootstrap_map.insert(target.bootstrap_index, LambdaBootstrap::Lambda(lambda_expr));
+            bootstrap_map.insert(
+                target.bootstrap_index,
+                LambdaBootstrap::Lambda(lambda_expr.into()),
+            );
         }
         if bootstrap_map == previous {
             break;
@@ -754,7 +759,7 @@ fn field_constant_value_with_pool(f: &Field, pool: &ConstantPool) -> Option<Stri
 fn render_method(
     m: &Method,
     cf: &ClassFile,
-    lambda_bootstrap: &HashMap<u16, LambdaBootstrap>,
+    lambda_bootstrap: &Arc<HashMap<u16, LambdaBootstrap>>,
     w: &mut IndentWriter,
 ) {
     // Skip bridge/synthetic methods
@@ -1234,7 +1239,7 @@ fn decompile_method_body(
     m: &Method,
     code: &crate::classfile::attribute::CodeAttribute,
     cf: &ClassFile,
-    lambda_bootstrap: &HashMap<u16, LambdaBootstrap>,
+    lambda_bootstrap: &Arc<HashMap<u16, LambdaBootstrap>>,
 ) -> String {
     let cfg = cfg_builder::build(code);
     let dom = DomTree::compute(&cfg);
@@ -1245,7 +1250,7 @@ fn decompile_method_body(
     // same names used in the signature so the body matches the declaration.
     let param_names = method_param_display_names(m);
     let context = RenderContext::for_method(code, cf, m.is_static(), &m.descriptor, &param_names)
-        .with_lambda_bootstrap(lambda_bootstrap);
+        .with_shared_lambda_bootstrap(Arc::clone(lambda_bootstrap));
     render_method_body(&arena, root, &context, 2, is_void_or_ctor)
 }
 

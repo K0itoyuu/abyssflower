@@ -27,17 +27,21 @@ impl Cfg {
     // ── block lookup ───────────────────────────────────────────────────
 
     pub fn block(&self, id: BlockId) -> &BasicBlock {
-        self.blocks
-            .iter()
-            .find(|b| b.id == id)
-            .expect("BlockId not found in CFG")
+        &self.blocks[self.block_index(id)]
     }
 
     pub fn block_mut(&mut self, id: BlockId) -> &mut BasicBlock {
-        self.blocks
-            .iter_mut()
-            .find(|b| b.id == id)
-            .expect("BlockId not found in CFG")
+        let index = self.block_index(id);
+        &mut self.blocks[index]
+    }
+
+    /// Real block IDs are their indices; EXIT occupies the last element.
+    pub(crate) fn block_index(&self, id: BlockId) -> usize {
+        if id == EXIT_BLOCK {
+            self.blocks.len() - 1
+        } else {
+            id as usize
+        }
     }
 
     pub fn entry(&self) -> &BasicBlock {
@@ -66,31 +70,36 @@ impl Cfg {
     /// Reverse post-order traversal starting from ENTRY.
     /// This is the standard order for dataflow analyses.
     pub fn rpo(&self) -> Vec<BlockId> {
-        let mut result = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-        self.dfs_post(ENTRY_BLOCK, &mut visited, &mut result);
-        result.reverse();
-        result
+        self.traversal(ENTRY_BLOCK, false)
     }
 
-    fn dfs_post(
-        &self,
-        id: BlockId,
-        visited: &mut std::collections::HashSet<BlockId>,
-        out: &mut Vec<BlockId>,
-    ) {
-        if !visited.insert(id) {
-            return;
+    pub(crate) fn reverse_rpo(&self) -> Vec<BlockId> {
+        self.traversal(EXIT_BLOCK, true)
+    }
+
+    fn traversal(&self, start: BlockId, reverse: bool) -> Vec<BlockId> {
+        let mut result = Vec::with_capacity(self.len());
+        let mut visited = vec![false; self.len()];
+        let mut pending = vec![(start, false)];
+        while let Some((id, expanded)) = pending.pop() {
+            if expanded {
+                result.push(id);
+                continue;
+            }
+            if std::mem::replace(&mut visited[self.block_index(id)], true) {
+                continue;
+            }
+            pending.push((id, true));
+            let block = self.block(id);
+            let neighbors = if reverse {
+                block.preds.iter().chain(&block.pred_exceptions)
+            } else {
+                block.succs.iter().chain(&block.succ_exceptions)
+            };
+            pending.extend(neighbors.rev().map(|&successor| (successor, false)));
         }
-        let block = self.block(id);
-        // Visit regular successors then exception successors
-        for &succ in &block.succs {
-            self.dfs_post(succ, visited, out);
-        }
-        for &succ in &block.succ_exceptions {
-            self.dfs_post(succ, visited, out);
-        }
-        out.push(id);
+        result.reverse();
+        result
     }
 
     // ── statistics ─────────────────────────────────────────────────────

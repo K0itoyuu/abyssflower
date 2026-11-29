@@ -16,7 +16,7 @@
 /// a labeled-block representation.
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::cfg::dominators::find_natural_loops;
+use crate::cfg::dominators::{find_natural_loops, source_loop_body};
 use crate::cfg::{BlockId, Cfg, DomTree, NaturalLoop, PostDomTree, ENTRY_BLOCK, EXIT_BLOCK};
 use crate::classfile::attribute::CodeAttribute;
 use crate::classfile::instruction::InsnKind;
@@ -53,7 +53,10 @@ impl<'a> RecoveryCtx<'a> {
         code: &'a CodeAttribute,
         use_nearest_branch_convergence: bool,
     ) -> Self {
-        let loops_vec = find_natural_loops(cfg, dom);
+        let mut loops_vec = find_natural_loops(cfg, dom);
+        for natural_loop in &mut loops_vec {
+            natural_loop.body = source_loop_body(cfg, dom, natural_loop);
+        }
         let mut loop_exit_guards = HashMap::<BlockId, (usize, bool)>::new();
         for natural_loop in &loops_vec {
             let body = natural_loop.body.iter().copied().collect::<HashSet<_>>();
@@ -346,7 +349,7 @@ fn try_recover_loop(
     } else if kind == LoopKind::DoWhile {
         tail_insns
     } else {
-        vec![]
+        Default::default()
     };
 
     // Claim the header block to prevent re-processing
@@ -366,11 +369,11 @@ fn try_recover_loop(
         // Single-block do-while: the header contains both the body instructions
         // and the trailing conditional branch (the back-edge test).  The body is
         // everything up to (but not including) the conditional branch.
-        let body_insns: Vec<_> = header_insns
+        let body_len = header_insns
             .iter()
             .take_while(|i| !is_conditional_branch(i.opcode))
-            .cloned()
-            .collect();
+            .count();
+        let body_insns = header_insns.slice(0..body_len);
         let hb = ctx.cfg.block(header);
         ctx.arena.alloc(Stmt::Block(BlockStmt {
             block_id: header,
@@ -399,11 +402,11 @@ fn try_recover_loop(
             // not merely a condition block. Preserve its straight-line prefix
             // before nested loops and latch guards. The trailing conditional
             // is represented by the nested construct or an explicit BreakIf.
-            let prefix = header_insns
+            let prefix_len = header_insns
                 .iter()
                 .take_while(|instruction| !is_conditional_branch(instruction.opcode))
-                .cloned()
-                .collect::<Vec<_>>();
+                .count();
+            let prefix = header_insns.slice(0..prefix_len);
             if prefix.is_empty() {
                 rest
             } else {
@@ -446,6 +449,18 @@ fn try_recover_loop(
 }
 
 fn find_loop_exit(ctx: &RecoveryCtx, lp: &NaturalLoop) -> Option<BlockId> {
+    for block in [lp.header, lp.tail] {
+        if let Some(exit) = ctx
+            .cfg
+            .block(block)
+            .succs
+            .iter()
+            .copied()
+            .find(|successor| *successor != EXIT_BLOCK && !lp.body.contains(successor))
+        {
+            return Some(exit);
+        }
+    }
     // The loop exit is the first block reachable from a loop block
     // that is NOT in the loop body.
     for &bid in &lp.body {
