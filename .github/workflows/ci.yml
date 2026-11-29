@@ -19,8 +19,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatin/rust-cache@v2
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
@@ -44,7 +42,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: Swatin/rust-cache@v2
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy

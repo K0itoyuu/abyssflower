@@ -90,9 +90,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatin/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
       - name: Install Linux ARM64 linker
         if: matrix.cross
         run: |
