@@ -112,6 +112,59 @@ fn apk_order_cross_file_resolution_and_grouping() {
 }
 
 #[test]
+fn paged_apk_matches_resident_output_and_can_be_reused_after_cancellation() {
+    let options = DecompileOptions {
+        low_memory: true,
+        ..Default::default()
+    };
+    let paged = DexRepository::from_apk(APK, &options).unwrap();
+    let resident = DexRepository::from_apk(APK, &Default::default()).unwrap();
+    let read = |repo: &DexRepository, lang, filter: Option<&str>| {
+        let mut results = Vec::new();
+        repo.decompile_into(lang, filter, |unit| {
+            results.push((
+                unit.class_name,
+                unit.language,
+                unit.source,
+                unit.diagnostics,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        results
+    };
+    let cancelled = paged.decompile_into(Lang::Auto, None, |_| {
+        Err(DecompileError::Android("stop".into()))
+    });
+    assert!(matches!(cancelled, Err(DecompileError::Android(message)) if message == "stop"));
+    for (lang, filter) in [
+        (Lang::Auto, None),
+        (Lang::Java, None),
+        (Lang::Smali, None),
+        (Lang::Kotlin, Some("A$Companion")),
+    ] {
+        assert_eq!(read(&resident, lang, filter), read(&paged, lang, filter));
+    }
+    let signature = "()Ljava/lang/String;";
+    assert_eq!(
+        paged
+            .resolve_method("A$Companion", "test", signature)
+            .unwrap(),
+        resident
+            .resolve_method("A$Companion", "test", signature)
+            .unwrap()
+    );
+    let limited = DecompileOptions {
+        max_archive_entry_size: 12,
+        ..options
+    };
+    assert!(matches!(
+        DexRepository::from_apk(APK, &limited),
+        Err(DecompileError::InputTooLarge { .. })
+    ));
+}
+
+#[test]
 fn metadata_and_forced_languages() {
     let out = Decompiler::default().decompile_dex(DATA).unwrap();
     assert!(out
@@ -283,6 +336,13 @@ fn cli_lists_selects_and_writes_sources() {
             .output()
             .unwrap()
     };
+    let resident = cli(&["--auto"]);
+    let paged = cli(&["--auto", "--low-memory"]);
+    assert!(paged.status.success());
+    assert_eq!(
+        (resident.stdout, resident.stderr),
+        (paged.stdout, paged.stderr)
+    );
     let list = cli(&["--list-classes"]);
     assert!(list.status.success());
     assert!(String::from_utf8(list.stdout)
@@ -725,7 +785,27 @@ fn compact_separate_data_and_apk_container_entries() {
     let repo = DexRepository::from_apk(&path, &Default::default()).unwrap();
     assert_eq!(repo.files().len(), 3);
     assert_eq!(repo.find("fixture.Lambda").unwrap().dex_id, 2);
-    assert_eq!(Decompiler::default().decompile_apk(&path).unwrap().len(), 4);
+    let normal = Decompiler::default().decompile_apk(&path).unwrap();
+    assert_eq!(normal.len(), 4);
+    let options = DecompileOptions {
+        low_memory: true,
+        ..Default::default()
+    };
+    let mapped = DexRepository::from_apk(&path, &options).unwrap();
+    assert_eq!(
+        mapped.files()[1].smali(0).unwrap(),
+        repo.files()[1].smali(0).unwrap()
+    );
+    assert_eq!(
+        mapped.files()[2].smali(0).unwrap(),
+        repo.files()[2].smali(0).unwrap()
+    );
+    let paged = Decompiler::new(options).decompile_apk(&path).unwrap();
+    assert_eq!(normal.len(), paged.len());
+    for (left, right) in normal.iter().zip(paged.iter()) {
+        assert_eq!(left.source, right.source);
+        assert_eq!(left.diagnostics, right.diagnostics);
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

@@ -135,6 +135,15 @@ pub(crate) fn decompile_kotlin_body_in_group(
         }
     }
     let original_code = m.code()?;
+    // Recover a dropped register body only if the instruction view fails.
+    let register_body = || {
+        if let Some(ir) = m.ir() {
+            render_ir_body(ir, parameter_names, indent)
+        } else {
+            let ir = group.register_fallback?(cf, m)?;
+            render_ir_body(&ir, parameter_names, indent)
+        }
+    };
     let normalized_code = normalize_coroutine_state_machine(m, original_code, cf);
     let is_coroutine_state_machine = normalized_code.is_some();
     let code = normalized_code.as_ref().unwrap_or(original_code);
@@ -149,7 +158,11 @@ pub(crate) fn decompile_kotlin_body_in_group(
         .with_shared_lambda_bootstrap(lambda_bootstrap)
         .with_coroutine_state_machine(is_coroutine_state_machine)
         .with_cfg_entries(&cfg);
-    if m.ir().is_none() && !is_coroutine_state_machine && !context.has_stack_join(&cfg) {
+    if m.ir().is_none()
+        && group.register_fallback.is_none()
+        && !is_coroutine_state_machine
+        && !context.has_stack_join(&cfg)
+    {
         if let Some(ir) = crate::ir::MethodIr::lift_stack(&cfg, &context, m) {
             if ir.blocks.len() == 1 || ir.needs_outer_bindings() {
                 if let Some(body) = kotlin_ir_body(&ir, parameter_names, indent) {
@@ -160,16 +173,16 @@ pub(crate) fn decompile_kotlin_body_in_group(
     }
     // If a cyclic stack join has no finite expression, use the register IR.
     // Its instructions already bind the values on the incoming paths.
-    if let Some(ir) = m.ir() {
-        if context.block_entries.values().any(|state| {
+    if (m.ir().is_some() || group.register_fallback.is_some())
+        && context.block_entries.values().any(|state| {
             state
                 .stack
                 .iter()
                 .any(|v| matches!(v.expr, Expr::Opaque { opcode: 0, .. }))
-        }) {
-            if let Some(body) = render_ir_body(ir, parameter_names, indent) {
-                return Some(body);
-            }
+        })
+    {
+        if let Some(body) = register_body() {
+            return Some(body);
         }
     }
     let context = RenderContext::new(context, group);
@@ -213,7 +226,7 @@ pub(crate) fn decompile_kotlin_body_in_group(
 
     let (arena, root) = recover_with_branch_convergence(&cfg, context.dominators(&cfg), code);
     if crate::codegen::method_ir::excessive_expansion(&arena, root) {
-        return render_ir_body(m.ir()?, parameter_names, indent);
+        return register_body();
     }
 
     let is_void_or_ctor = m.is_constructor() || m.descriptor.ends_with(")V");
@@ -221,10 +234,7 @@ pub(crate) fn decompile_kotlin_body_in_group(
     // A JVM stack merge can lose the receiver of a call or the value
     // reaching a return. DEX still has the explicit register definitions.
     if body.contains("/* opaque ") || body.contains("/* ? */") {
-        if let Some(recovered) = m
-            .ir()
-            .and_then(|ir| render_ir_body(ir, parameter_names, indent))
-        {
+        if let Some(recovered) = register_body() {
             return Some(recovered);
         }
     }

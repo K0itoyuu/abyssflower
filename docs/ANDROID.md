@@ -36,6 +36,29 @@ The exported files serve inspection. An Android
 SDK project, signatures, native libraries and asset extraction are outside the
 scope of this mode.
 
+## Large APKs
+
+Use the default mode for throughput. It retains the indexed DEX images in
+memory, builds Kotlin classes in parallel, and batches Java output in input
+order. Set `RAYON_NUM_THREADS` before starting the CLI to limit worker count.
+
+```sh
+abyssflower app.apk --auto --low-memory > sources.txt
+```
+
+`--low-memory` creates a private temporary file for each expanded APK DEX
+entry. Provision temporary storage for all DEX images, including any expanded
+CompactDEX data. Logical DEX 041 headers share a single image. The reader maps
+pages on demand, releases each working view when done and closes the temporary
+files when the repository is dropped, including on early return. In large
+multidex batches it can also rebuild Kotlin fallback graphs on demand. The
+memory and time tradeoff depends on the input, filesystem and OS page cache.
+
+For Rust, set `DecompileOptions { low_memory: true, ..Default::default() }`
+and consume `Decompiler::decompile_apk_into` output as it arrives. Collecting
+all units with `decompile_apk` keeps the complete source text in memory.
+`DexRepository::from_apk` and `DexRepository::open` accept the same options.
+
 ## DEX 041 and CompactDEX
 
 A DEX 041 container can have multiple logical headers. The CLI processes all
@@ -126,8 +149,9 @@ resource lookup, including configuration-specific values.
 * Standalone DEX uses `--max-class-size`. APK reads apply `--max-archive-entry-size`
   per expanded entry and `--max-archive-size` to both the input file and total
   expanded bytes read per operation. All DEX bytes stay available for lookup.
-  Source mode builds one semantic DEX model at a time. It batches Java output
-  and groups Kotlin declarations by owner. Large multidex inputs merge rendered
+  Source mode builds one semantic DEX model at a time. It caches external
+  Kotlin signatures per run with limits on both classes and members, batches
+  Java output and groups Kotlin declarations by owner. Large multidex inputs merge rendered
   fragments after the last DEX for each group. Hosts and companion objects
   are rendered together to resolve property initializers. Multifile parts are
   merged at the end. The input limits do not bound total process memory.

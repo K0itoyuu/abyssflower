@@ -64,6 +64,10 @@ struct Cli {
     #[arg(long, conflicts_with = "mcp")]
     smali: bool,
 
+    /// Page APK bytecode through temporary files to reduce peak memory.
+    #[arg(long, requires = "files", conflicts_with_all = ["mcp", "jar", "resources", "cdex_data"])]
+    low_memory: bool,
+
     /// List the classes of one DEX, CompactDEX or APK.
     #[arg(long, conflicts_with_all=["mcp","language","class","output","resources","jar"])]
     list_classes: bool,
@@ -115,6 +119,7 @@ fn main() -> ExitCode {
     };
     let decompiler = Decompiler::new(DecompileOptions {
         language,
+        low_memory: cli.low_memory,
         max_class_size: cli.max_class_size,
         max_archive_size: cli.max_archive_size,
         max_archive_entry_size: cli.max_archive_entry_size,
@@ -137,6 +142,7 @@ fn main() -> ExitCode {
         )
     });
     if android
+        || cli.low_memory
         || cli.cdex_data.is_some()
         || cli.smali
         || cli.list_classes
@@ -150,6 +156,10 @@ fn main() -> ExitCode {
         let apk = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+        if cli.low_memory && !apk {
+            eprintln!("Error: --low-memory requires an APK");
+            return ExitCode::from(2);
+        }
         if !android || (cli.resources && !apk) {
             eprintln!("Error: expected DEX, CompactDEX or APK input (--resources requires APK)");
             return ExitCode::from(2);
@@ -284,13 +294,23 @@ fn android_input(
         }
         return Ok(());
     }
+    if writer.directory.is_some() {
+        return repository.decompile_into(options.language, cli.class.as_deref(), |output| {
+            writer.emit(&output, None)
+        });
+    }
+    let prefix = if cli.smali { "#" } else { "//" };
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     repository.decompile_into(options.language, cli.class.as_deref(), |output| {
-        if writer.directory.is_none() {
-            let prefix = if cli.smali { "#" } else { "//" };
-            println!("{prefix} {}", output.class_name);
+        writeln!(stdout, "{prefix} {}", output.class_name)?;
+        for diagnostic in &output.diagnostics {
+            eprintln!("Warning: {}", diagnostic.message);
         }
-        writer.emit(&output, None)
-    })
+        stdout.write_all(output.source.as_bytes())?;
+        Ok(())
+    })?;
+    stdout.flush()?;
+    Ok(())
 }
 
 struct OutputWriter {

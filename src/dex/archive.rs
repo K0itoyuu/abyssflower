@@ -1,6 +1,6 @@
 use super::{invalid, DexFile};
 use crate::archive::ArchiveReader;
-use crate::decompiler::{enforce_size, read_limited, zip_io_error};
+use crate::decompiler::{enforce_size, read_limited, read_sized, zip_io_error};
 use crate::{DecompileOptions, Result};
 use std::{collections::BTreeMap, fs::File, path::Path};
 
@@ -26,8 +26,8 @@ impl Apk {
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {
         let entry = self.zip.by_name(name).map_err(zip_io_error)?;
         let limit = self.entry_limit.min(self.remaining);
-        enforce_size(entry.size(), limit)?;
-        let data = read_limited(entry, limit)?;
+        let size = entry.size();
+        let data = read_sized(entry, size, limit)?;
         self.remaining -= data.len() as u64;
         Ok(data)
     }
@@ -44,7 +44,7 @@ fn dex_number(name: &str) -> Option<u32> {
     suffix.parse().ok().filter(|n| *n >= 2)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClassLocation {
     pub dex_id: usize,
     pub class_index: u32,
@@ -109,7 +109,11 @@ impl DexRepository {
         }
         let mut files = Vec::new();
         for (_, name) in entries {
-            files.extend(DexFile::parse_all(archive.read(&name)?)?);
+            let mut parsed = DexFile::parse_all(archive.read(&name)?)?;
+            if options.low_memory {
+                DexFile::page_out(&mut parsed)?;
+            }
+            files.extend(parsed);
         }
         Self::new(files)
     }
@@ -126,8 +130,8 @@ impl DexRepository {
     }
     pub fn from_dex(path: impl AsRef<Path>, options: &DecompileOptions) -> Result<Self> {
         let file = File::open(path)?;
-        enforce_size(file.metadata()?.len(), options.max_class_size)?;
-        Self::parse(read_limited(file, options.max_class_size)?)
+        let size = file.metadata()?.len();
+        Self::parse(read_sized(file, size, options.max_class_size)?)
     }
     pub fn files(&self) -> &[DexFile] {
         &self.files
@@ -140,7 +144,11 @@ impl DexRepository {
             .strip_prefix('L')
             .and_then(|s| s.strip_suffix(';'))
             .unwrap_or(name);
-        self.index.get(&name.replace('.', "/")).copied()
+        if name.contains('.') {
+            self.index.get(&name.replace('.', "/")).copied()
+        } else {
+            self.index.get(name).copied()
+        }
     }
     /// Resolve a field by its declaring class and descriptor across DEX files.
     pub fn resolve_field(
@@ -152,7 +160,7 @@ impl DexRepository {
         let Some(loc) = self.find(owner) else {
             return Ok(None);
         };
-        let file = &self.files[loc.dex_id];
+        let file = self.files[loc.dex_id].scoped()?;
         let dex = file.view();
         for field in file.members(loc.class_index)?.fields() {
             let id = dex.field_id(field.field_idx)?;
@@ -174,7 +182,7 @@ impl DexRepository {
         let Some(loc) = self.find(owner) else {
             return Ok(None);
         };
-        let file = &self.files[loc.dex_id];
+        let file = self.files[loc.dex_id].scoped()?;
         let dex = file.view();
         for method in file.members(loc.class_index)?.methods() {
             let id = dex.method_id(method.method_idx)?;

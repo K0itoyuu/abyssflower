@@ -55,9 +55,35 @@ pub enum DexFormat {
     },
 }
 
+enum DexBytes {
+    Resident(Vec<u8>),
+    Paged(memmap2::Mmap),
+}
+
+impl AsRef<[u8]> for DexBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Resident(bytes) => bytes,
+            Self::Paged(view) => view,
+        }
+    }
+}
+
+type Backing = Arc<asc_dex::DexFile<DexBytes>>;
+
+impl DexBytes {
+    fn mapped(file: &std::fs::File) -> Result<Backing> {
+        // SAFETY: page_out creates an anonymous private file, finishes all
+        // writes before mapping it, and never exposes or mutates the handle.
+        let view = unsafe { memmap2::Mmap::map(file)? };
+        Ok(Arc::new(asc_dex::DexFile::new(Self::Paged(view))?))
+    }
+}
+
 /// Owned file with lazy table, annotation, method and debug-info access.
 pub struct DexFile {
-    backing: Arc<asc_dex::DexFile<Vec<u8>>>,
+    backing: Backing,
+    paged: Option<Arc<std::fs::File>>,
     secondary: OnceLock<asc_dex::DexFile<Vec<u8>>>,
     header: Header,
     format: DexFormat,
@@ -148,7 +174,7 @@ impl DexFile {
     }
 
     fn standard(bytes: Vec<u8>, format: DexFormat) -> Result<Self> {
-        let raw = asc_dex::DexFile::new(bytes)?;
+        let raw = asc_dex::DexFile::new(DexBytes::Resident(bytes))?;
         let dex = raw.dex();
         let h = dex.header();
         if h.magic[7] != 0 || !matches!(h.version(), 35 | 37..=40) {
@@ -165,6 +191,7 @@ impl DexFile {
         Ok(Self {
             header: h.clone(),
             backing: Arc::new(raw),
+            paged: None,
             secondary: OnceLock::new(),
             format,
             classes,
@@ -193,16 +220,38 @@ impl DexFile {
             _ => self.backing.dex(),
         }
     }
-    // During batch emission, release a secondary header's materialized view
-    // before visiting the next one. The class index and container stay shared.
-    fn scoped(&self) -> Self {
-        Self {
-            backing: Arc::clone(&self.backing),
+    // All logical 041 headers in an APK entry share one physical image.
+    fn page_out(files: &mut [Self]) -> Result<()> {
+        use std::io::Write;
+        let Some(first) = files.first() else {
+            return Ok(());
+        };
+        let mut file = tempfile::tempfile()?;
+        file.write_all(first.backing.bytes())?;
+        let file = Arc::new(file);
+        let backing = DexBytes::mapped(&file)?;
+        for logical in files {
+            logical.backing = Arc::clone(&backing);
+            logical.paged = Some(Arc::clone(&file));
+        }
+        Ok(())
+    }
+
+    // A short-lived view releases faulted pages and any secondary 041
+    // normalization as soon as a batch or owner lookup finishes.
+    fn scoped(&self) -> Result<Self> {
+        let backing = match &self.paged {
+            None => Arc::clone(&self.backing),
+            Some(file) => DexBytes::mapped(file)?,
+        };
+        Ok(Self {
+            backing,
+            paged: None,
             header: self.header.clone(),
             classes: Arc::clone(&self.classes),
             format: self.format,
             secondary: OnceLock::new(),
-        }
+        })
     }
     pub fn classes(&self) -> &[DexClass] {
         &self.classes

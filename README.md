@@ -96,6 +96,10 @@ and [fixture provenance](tests/kotlin_data/README.md).
 
 ## Performance
 
+For large APKs, use [`--low-memory`](docs/ANDROID.md#large-apks) to back DEX
+images with temporary files and release Kotlin fallback graphs earlier.
+The default mode keeps DEX images in memory for faster access.
+
 The release tag `v0.3.1` (commit `2dcc6c9907d5704669786dacebc8535a272132a7`)
 was built and compared with a 0.4.0 development snapshot on Windows 10 x86_64,
 using rustc 1.99.0, release `--no-default-features`, an identical `Cargo.lock`,

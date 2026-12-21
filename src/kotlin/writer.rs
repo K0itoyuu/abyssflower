@@ -30,8 +30,13 @@ pub struct KotlinSourceUnit {
     pub source: String,
 }
 
+type RegisterFallback<'a> = dyn Fn(&ClassFile, &crate::classfile::member::Method) -> Option<crate::ir::MethodIr>
+    + Sync
+    + 'a;
+
 pub(crate) struct KotlinGroupContext<'a> {
-    classes: &'a [ClassFile],
+    pub(crate) register_fallback: Option<&'a RegisterFallback<'a>>,
+    classes: Vec<&'a ClassFile>,
     by_name: HashMap<&'a str, &'a ClassFile>,
     function_objects: OnceLock<Vec<(String, String, usize)>>,
     metadata: HashMap<&'a str, KotlinMetadata>,
@@ -70,11 +75,16 @@ pub(super) fn resolve_enum_locals(expr: &mut Expr, stmts: &[Expr]) {
 }
 impl<'a> KotlinGroupContext<'a> {
     pub(crate) fn new(classes: &'a [ClassFile]) -> Self {
+        Self::with_owners(classes, &[])
+    }
+
+    pub(crate) fn with_owners(local: &'a [ClassFile], owners: &'a [Arc<ClassFile>]) -> Self {
+        let classes: Vec<_> = local.iter().chain(owners.iter().map(Arc::as_ref)).collect();
         Self {
-            classes,
+            register_fallback: None,
             by_name: classes
                 .iter()
-                .map(|class| (class.this_class.as_str(), class))
+                .map(|&class| (class.this_class.as_str(), class))
                 .collect(),
             function_objects: OnceLock::new(),
             metadata: classes
@@ -95,6 +105,7 @@ impl<'a> KotlinGroupContext<'a> {
                 .iter()
                 .map(|class| (class.this_class.as_str(), OnceLock::new()))
                 .collect(),
+            classes,
         }
     }
 
@@ -198,7 +209,12 @@ impl<'a> KotlinGroupContext<'a> {
         self.enum_mappings
             .get_or_init(|| {
                 let mut mappings = HashMap::<(String, String), HashMap<i32, String>>::new();
-                for class in self.classes {
+                for &class in &self.classes {
+                    // Every accepted entry below is indexed by an ordinal() call.
+                    if !class.constant_pool.entries().any(|entry| matches!(entry,
+                        CpEntry::Methodref(r) | CpEntry::InterfaceMethodref(r) if r.name.as_ref() == "ordinal")) {
+                        continue;
+                    }
                     let Some(code) = class
                         .methods
                         .iter()

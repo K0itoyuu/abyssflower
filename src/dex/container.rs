@@ -50,11 +50,12 @@ pub(super) fn parse(mut bytes: Vec<u8>) -> Result<Vec<DexFile>> {
     }
     bytes[..HEADER].copy_from_slice(&original);
     let container_size = bytes.len() as u32;
-    let backing = Arc::new(asc_dex::DexFile::new(bytes)?);
+    let backing = Arc::new(asc_dex::DexFile::new(super::DexBytes::Resident(bytes))?);
     Ok(entries
         .into_iter()
         .map(|(offset, header, classes)| DexFile {
             backing: Arc::clone(&backing),
+            paged: None,
             secondary: OnceLock::new(),
             header,
             classes,

@@ -4,6 +4,12 @@ The asc-dex, asc-dalvik, asc-smali, asc-query, asc-axml and asc-arsc crates
 are distributed under Apache-2.0. See LICENSE.
 https://github.com/Ylarod/asc-rs
 
+The memmap2, tempfile and fastrand crates are available under Apache-2.0
+or MIT. See LICENSE for the Apache-2.0 terms.
+https://github.com/RazrFalcon/memmap2-rs
+https://github.com/Stebalien/tempfile
+https://github.com/smol-rs/fastrand
+
 The droidsaw-dex and droidsaw-common crates are distributed under BSD-3-Clause.
 https://github.com/droidsaw/droidsaw-dex
 

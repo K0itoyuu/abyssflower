@@ -1,6 +1,6 @@
 //! Convert DEX Kotlin metadata and member descriptors to the same input model
 //! as the class-file frontend. Keep associated classes together across shards.
-use super::{invalid, lower, DexAnalysis, DexClass};
+use super::{invalid, lower, ClassLocation, DexAnalysis, DexClass};
 use crate::{
     classfile::{
         attribute::{Annotation, Attribute, ConstantValueAttribute, ElementValue},
@@ -14,6 +14,10 @@ use asc_dex::{
     annotations::{parse_annotation_set, AnnotationsDirectory},
     encoded::{parse_annotation_item, EncodedValue},
     Dex, NO_INDEX,
+};
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::Arc,
 };
 
 fn value(dex: &Dex<'_>, v: &EncodedValue) -> Result<ElementValue> {
@@ -98,20 +102,46 @@ pub(super) fn java_class(analysis: &DexAnalysis<'_>, class: &DexClass) -> Result
 enum View {
     Inspect,
     Java,
-    Kotlin,
+    Kotlin { defer: bool },
+}
+
+/// Ordinary Kotlin bodies use the compatibility view and only need the
+/// register graph when expression recovery fails. Keep cross-shard pairs,
+/// function objects (also rendered in isolation) and enum initializers eager.
+fn defer_fallbacks(class: &DexClass, annotation: &Annotation) -> bool {
+    use crate::kotlin::metadata::ClassKind;
+    if class.definition.interfaces_off != 0 {
+        return false;
+    }
+    !parse_kotlin_metadata(std::slice::from_ref(annotation))
+        .and_then(|metadata| metadata.class)
+        .is_some_and(|c| {
+            c.companion_object_name.is_some() || c.flags.class_kind() == ClassKind::CompanionObject
+        })
+}
+
+fn needed_for_declaration(ir: &crate::ir::MethodIr) -> bool {
+    // inlined_log_tag searches the host's register graphs, including methods
+    // that are never rendered as standalone declarations.
+    ir.blocks.iter().flat_map(|b| &b.instructions).any(|op| {
+        use crate::ir::{Expr, IrInstruction};
+        matches!(op, IrInstruction::Effect(Expr::Invoke {owner,..}) | IrInstruction::Assign{value: Expr::Invoke{owner,..},..} if owner.ends_with("Log"))
+    })
 }
 
 pub(super) fn kotlin_class(
     analysis: &DexAnalysis<'_>,
     class: &DexClass,
     annotation: Annotation,
+    low_memory: bool,
 ) -> Result<ClassFile> {
+    let defer = low_memory && defer_fallbacks(class, &annotation);
     lift_class(
         analysis.file,
         class,
         Some(annotation),
         Some(analysis),
-        View::Kotlin,
+        View::Kotlin { defer },
     )
 }
 
@@ -163,7 +193,7 @@ fn lift_class(
     }
     let data = file.members(class.index)?;
     let mut pool = Vec::new();
-    let mut methods = Vec::new();
+    let mut methods = Vec::with_capacity(data.direct_methods.len() + data.virtual_methods.len());
     let mut bootstraps = Vec::new();
     for m in data.methods() {
         let method = dex.method_id(m.method_idx)?;
@@ -171,6 +201,7 @@ fn lift_class(
         let descriptor = dex.proto_descriptor(method.proto_idx.into())?;
         let mut attributes = Vec::new();
         if let Some(analysis) = analysis.filter(|_| m.code_off != 0) {
+            let bootstraps_before = bootstraps.len();
             let (mut ir, locals, stack) =
                 lower::method(analysis, m, &descriptor, &mut pool, &mut bootstraps).map_err(
                     |e| invalid(format!("{}->{name}{descriptor}: {e}", class.descriptor)),
@@ -180,7 +211,7 @@ fn lift_class(
             let pattern_view = match view {
                 View::Java => false,
                 View::Inspect => true,
-                View::Kotlin => {
+                View::Kotlin { .. } => {
                     name.starts_with('<')
                         || name.contains('$')
                         || name.starts_with("get")
@@ -195,7 +226,23 @@ fn lift_class(
                 attributes.push(Attribute::Code(code));
             }
             ir.fold_temporaries();
-            attributes.push(Attribute::MethodIr(ir.into()));
+            // Code suffices on the common path. Drop the graph here; a failed
+            // stack recovery may recreate it from the still-live DEX model.
+            // Bootstraps refer to class-local indices, so retain those graphs.
+            let deferred = matches!(view, View::Kotlin { defer: true })
+                && pattern_view
+                && name != "<clinit>"
+                && name != "invokeSuspend"
+                && bootstraps.len() == bootstraps_before
+                && !crate::kotlin::body_writer::direct_body(&ir)
+                && !needed_for_declaration(&ir);
+            if !deferred {
+                if matches!(view, View::Kotlin { .. }) {
+                    ir.compact();
+                }
+                attributes.push(Attribute::MethodIr(ir.into()));
+            }
+            attributes.shrink_to_fit();
         }
         methods.push(Method {
             access_flags: m.access_flags as u16,
@@ -266,47 +313,93 @@ fn lift_class(
     })
 }
 
-/// Resolve signatures outside the current group or shard.
-/// Only lift metadata and signatures for externally referenced owners.
-pub(super) fn include_owners(
-    repo: &super::DexRepository,
-    classes: &mut Vec<ClassFile>,
-) -> Result<()> {
-    use crate::classfile::constant_pool::CpEntry;
-    use std::collections::BTreeSet;
-    let mut names = BTreeSet::new();
-    for class in classes.iter() {
-        let mut name = class.this_class.as_str();
-        while let Some((host, _)) = name.rsplit_once('$') {
-            names.insert(std::sync::Arc::<str>::from(host));
-            name = host;
+/// Signature-only declarations shared between shards of one decompilation.
+/// Non-Kotlin classes use one bit each. Bound positive entries by both the
+/// number of classes and the number of members, independently of APK size.
+#[derive(Default)]
+pub(super) struct OwnerCache {
+    absent: HashMap<usize, Vec<bool>>,
+    entries: HashMap<ClassLocation, Arc<ClassFile>>,
+    order: VecDeque<ClassLocation>,
+    members: usize,
+}
+
+impl OwnerCache {
+    fn insert(&mut self, loc: ClassLocation, class: &Arc<ClassFile>) {
+        const CLASSES: usize = 2048;
+        const MEMBERS: usize = 16384;
+        let cost = class.methods.len() + class.fields.len();
+        if cost > MEMBERS {
+            return;
         }
-        for entry in class.constant_pool.entries() {
-            if let CpEntry::Fieldref(r) | CpEntry::Methodref(r) | CpEntry::InterfaceMethodref(r) =
-                entry
-            {
-                names.insert(r.class_name.clone());
+        while self.entries.len() >= CLASSES || self.members + cost > MEMBERS {
+            let old = self.order.pop_front().expect("non-empty owner cache");
+            let removed = self.entries.remove(&old).expect("cached declaration");
+            self.members -= removed.methods.len() + removed.fields.len();
+        }
+        self.members += cost;
+        self.entries.insert(loc, Arc::clone(class));
+        self.order.push_back(loc);
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        repo: &super::DexRepository,
+        classes: &[ClassFile],
+    ) -> Result<Vec<Arc<ClassFile>>> {
+        let mut names = BTreeSet::new();
+        for class in classes {
+            let mut name = class.this_class.as_str();
+            while let Some((host, _)) = name.rsplit_once('$') {
+                names.insert(host);
+                name = host;
+            }
+            for entry in class.constant_pool.entries() {
+                if let CpEntry::Fieldref(r)
+                | CpEntry::Methodref(r)
+                | CpEntry::InterfaceMethodref(r) = entry
+                {
+                    names.insert(r.class_name.as_ref());
+                }
             }
         }
-    }
-    for class in classes.iter() {
-        names.remove(class.this_class.as_str());
-    }
-    // Materialize a secondary 041 header at most once per referenced file.
-    let mut owners = names
-        .iter()
-        .filter_map(|n| repo.find(n))
-        .collect::<Vec<_>>();
-    owners.sort_by_key(|loc| loc.dex_id);
-    for group in owners.chunk_by(|a, b| a.dex_id == b.dex_id) {
-        let file = repo.files[group[0].dex_id].scoped();
-        let view = file.view();
-        for loc in group {
-            let c = &file.classes()[loc.class_index as usize];
-            if let Ok(Some(a)) = metadata(&view, c) {
-                classes.push(lift(&file, c, Some(a), None)?);
+        for class in classes {
+            names.remove(class.this_class.as_str());
+        }
+        let mut owners = names
+            .into_iter()
+            .filter_map(|n| repo.find(n))
+            .collect::<Vec<_>>();
+        owners.sort_by_key(|loc| loc.dex_id);
+        let mut result = Vec::new();
+        for group in owners.chunk_by(|a, b| a.dex_id == b.dex_id) {
+            // Defer mapping (and 041 header normalization) until the first miss.
+            let mut scoped = None;
+            for &loc in group {
+                let index = loc.class_index as usize;
+                if self.absent.get(&loc.dex_id).is_some_and(|bits| bits[index]) {
+                    continue;
+                }
+                if let Some(class) = self.entries.get(&loc) {
+                    result.push(Arc::clone(class));
+                    continue;
+                }
+                let file = match &scoped {
+                    Some(file) => file,
+                    None => scoped.insert(repo.files[loc.dex_id].scoped()?),
+                };
+                let c = &file.classes()[index];
+                if let Ok(Some(annotation)) = metadata(&file.view(), c) {
+                    let class = Arc::new(lift(file, c, Some(annotation), None)?);
+                    self.insert(loc, &class);
+                    result.push(class);
+                } else {
+                    self.absent
+                        .entry(loc.dex_id)
+                        .or_insert_with(|| vec![false; file.classes().len()])[index] = true;
+                }
             }
         }
+        Ok(result)
     }
-    Ok(())
 }

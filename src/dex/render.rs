@@ -108,8 +108,11 @@ impl DexRepository {
         }
         let mut fragments = crate::kotlin::writer::KotlinFragments::default();
         let mut pairs = CompanionPairs::default();
+        let mut owner_cache = kotlin::OwnerCache::default();
         let mut kotlin_classes = Vec::new();
-        let batch_size = rayon::current_num_threads().clamp(1, 16);
+        // Give workers more than one class per wave to absorb outliers.
+        // Keep both the ordered output buffer and speculative work bounded.
+        let batch_size = (rayon::current_num_threads() * 8).min(64);
         let target =
             selected.map(|loc| self.files[loc.dex_id].classes()[loc.class_index as usize].name());
         // Kotlin multifile parts render under their facade name, which
@@ -132,7 +135,8 @@ impl DexRepository {
             if relevant.is_empty() {
                 continue;
             }
-            let file = file.scoped();
+            let defer = streaming && file.paged.is_some();
+            let file = file.scoped()?;
             if language == Lang::Smali {
                 for c in relevant {
                     emit(output(c.name(), language, file.smali(c.index)?)?)?;
@@ -144,40 +148,53 @@ impl DexRepository {
             let mut java = Vec::new();
             let start = kotlin_classes.len();
             let mut wrappers = Vec::new();
-            for class in relevant {
-                let mut diagnostic = None;
-                if language != Lang::Java {
-                    let result = kotlin::metadata(&dex, class).and_then(|a| {
-                        a.map(|a| kotlin::kotlin_class(&analysis, class, a))
-                            .transpose()
-                    });
-                    match result {
-                        Ok(Some(cf)) => {
-                            requested_kotlin |= matches(class.index);
-                            kotlin_classes.push(cf);
-                            continue;
+            if language == Lang::Java {
+                java.extend(relevant.into_iter().map(|c| (c, None)));
+            } else {
+                // Workers share the immutable semantic model. Commit results in
+                // class order so errors, companion pairs and fallbacks are stable.
+                for chunk in relevant.chunks(batch_size * 8) {
+                    let lifted = chunk
+                        .par_iter()
+                        .map(|&class| {
+                            kotlin::metadata(&dex, class)?
+                                .map(|annotation| {
+                                    kotlin::kotlin_class(&analysis, class, annotation, defer)
+                                })
+                                .transpose()
+                        })
+                        .collect::<Vec<_>>();
+                    for (&class, result) in chunk.iter().zip(lifted) {
+                        let mut diagnostic = None;
+                        match result {
+                            Ok(Some(cf)) => {
+                                requested_kotlin |= matches(class.index);
+                                kotlin_classes.push(cf);
+                                continue;
+                            }
+                            _ if !matches(class.index) => continue,
+                            Ok(None)
+                                if target.is_none()
+                                    && analysis.lambdas.contains_key(class.name()) =>
+                            {
+                                wrappers.push(class);
+                                continue;
+                            }
+                            Ok(None) if language == Lang::Kotlin => {
+                                return Err(DecompileError::InvalidKotlinMetadata)
+                            }
+                            Err(e) if language == Lang::Kotlin => return Err(e),
+                            Err(e) => {
+                                diagnostic = Some(warning(format!(
+                                    "Kotlin recovery failed for {}: {e}. Emitted Java",
+                                    class.name()
+                                )))
+                            }
+                            Ok(None) => {}
                         }
-                        _ if !matches(class.index) => continue,
-                        Ok(None)
-                            if target.is_none() && analysis.lambdas.contains_key(class.name()) =>
-                        {
-                            wrappers.push(class);
-                            continue;
-                        }
-                        Ok(None) if language == Lang::Kotlin => {
-                            return Err(DecompileError::InvalidKotlinMetadata)
-                        }
-                        Err(e) if language == Lang::Kotlin => return Err(e),
-                        Err(e) => {
-                            diagnostic = Some(warning(format!(
-                                "Kotlin recovery failed for {}: {e}. Emitted Java",
-                                class.name()
-                            )))
-                        }
-                        Ok(None) => {}
+                        java.push((class, diagnostic));
                     }
                 }
-                java.push((class, diagnostic));
             }
             // A synthetic SAM class is dispensable only after its Kotlin owner
             // was successfully lifted. Java fallback still needs that definition.
@@ -242,15 +259,29 @@ impl DexRepository {
             }
             if streaming {
                 drop(fallback);
-                drop(analysis);
+                let model = defer.then_some(analysis);
+                let restore = |cf: &crate::ClassFile, method: &crate::classfile::member::Method| {
+                    let model = model.as_ref()?;
+                    let loc = self.find(&cf.this_class)?;
+                    if loc.dex_id != dex_id {
+                        return None;
+                    }
+                    // lift_class preserves the DEX method order, including overloads.
+                    let index = cf.methods.iter().position(|m| std::ptr::eq(m, method))?;
+                    let members = model.file.members(loc.class_index).ok()?;
+                    let encoded = members.methods().nth(index)?;
+                    model.method_ir(encoded).ok()
+                };
                 pairs.gather(&mut kotlin_classes, dex_id, |name| {
                     self.find(name).map(|loc| loc.dex_id)
                 });
-                let count = kotlin_classes.len();
-                kotlin::include_owners(self, &mut kotlin_classes)?;
-                let context = KotlinGroupContext::new(&kotlin_classes);
+                let owners = owner_cache.resolve(self, &kotlin_classes)?;
+                let mut context = KotlinGroupContext::with_owners(&kotlin_classes, &owners);
+                if defer {
+                    context.register_fallback = Some(&restore);
+                }
                 fragments.push_shard(
-                    &kotlin_classes[..count],
+                    &kotlin_classes,
                     &context,
                     |family| last_shard[family] <= dex_id,
                     |unit| -> Result<()> {
@@ -264,11 +295,12 @@ impl DexRepository {
             emit(output(&unit.class_name, Lang::Kotlin, unit.source)?)?;
         }
         if requested_kotlin && !streaming {
-            let emit_count = kotlin_classes.len();
-            if target.is_some() {
-                kotlin::include_owners(self, &mut kotlin_classes)?;
-            }
-            let context = KotlinGroupContext::new(&kotlin_classes);
+            let owners = if target.is_some() {
+                owner_cache.resolve(self, &kotlin_classes)?
+            } else {
+                Vec::new()
+            };
+            let context = KotlinGroupContext::with_owners(&kotlin_classes, &owners);
             let facade = target.and_then(|name| {
                 let metadata = context.metadata(name)?;
                 let class = context.get(name)?;
@@ -276,22 +308,18 @@ impl DexRepository {
                     .then(|| crate::kotlin::writer::multi_file_facade_name(class, metadata))
             });
             let mut count = 0;
-            render_kotlin_group_into(
-                &kotlin_classes[..emit_count],
-                &context,
-                |unit| -> Result<()> {
-                    if target.is_none_or(|n| {
-                        n == unit.class_name
-                            || facade.as_deref() == Some(unit.class_name.as_str())
-                            || n.strip_prefix(&unit.class_name)
-                                .is_some_and(|suffix| suffix.starts_with('$'))
-                    }) {
-                        emit(output(&unit.class_name, Lang::Kotlin, unit.source)?)?;
-                        count += 1;
-                    }
-                    Ok(())
-                },
-            )?;
+            render_kotlin_group_into(&kotlin_classes, &context, |unit| -> Result<()> {
+                if target.is_none_or(|n| {
+                    n == unit.class_name
+                        || facade.as_deref() == Some(unit.class_name.as_str())
+                        || n.strip_prefix(&unit.class_name)
+                            .is_some_and(|suffix| suffix.starts_with('$'))
+                }) {
+                    emit(output(&unit.class_name, Lang::Kotlin, unit.source)?)?;
+                    count += 1;
+                }
+                Ok(())
+            })?;
             if target.is_some() && count == 0 {
                 return Err(invalid("no Kotlin source unit for selected class"));
             }
@@ -361,6 +389,64 @@ mod tests {
     use crate::kotlin::writer::KotlinFragments;
 
     #[test]
+    fn external_signatures_are_shared_without_retaining_method_graphs() {
+        let repo = DexRepository::from_apk(
+            "tests/android/multi.apk",
+            &crate::DecompileOptions {
+                low_memory: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let local = repo.find("A$Companion").unwrap();
+        let classes = [repo.files()[local.dex_id]
+            .analyze()
+            .unwrap()
+            .lower_class(local.class_index)
+            .unwrap()];
+        let mut cache = kotlin::OwnerCache::default();
+        let first = cache.resolve(&repo, &classes).unwrap();
+        let second = cache.resolve(&repo, &classes).unwrap();
+        let host = first
+            .iter()
+            .position(|owner| owner.this_class == "A")
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first[host], &second[host]));
+        assert!(!first[host].methods.is_empty());
+        assert!(first[host]
+            .methods
+            .iter()
+            .all(|m| m.ir().is_none() && m.code().is_none()));
+    }
+
+    #[test]
+    fn deferred_graphs_can_be_recovered_from_the_active_dex() {
+        let file = crate::DexFile::parse(include_bytes!("../../tests/android/data.dex").as_slice())
+            .unwrap();
+        let model = file.analyze().unwrap();
+        let mut deferred = 0;
+        for class in file.classes() {
+            let annotation = kotlin::metadata(&file.view(), class).unwrap().unwrap();
+            let eager = kotlin::kotlin_class(&model, class, annotation.clone(), false).unwrap();
+            let paged = kotlin::kotlin_class(&model, class, annotation, true).unwrap();
+            let members = file.members(class.index).unwrap();
+            for ((before, after), encoded) in eager
+                .methods
+                .iter()
+                .zip(&paged.methods)
+                .zip(members.methods())
+            {
+                if before.ir().is_some() && after.ir().is_none() {
+                    assert!(after.code().is_some());
+                    assert_eq!(before.ir().unwrap(), &model.method_ir(encoded).unwrap());
+                    deferred += 1;
+                }
+            }
+        }
+        assert!(deferred > 0);
+    }
+
+    #[test]
     fn release_graphs_between_companion_and_host_in_either_order() {
         let repo = DexRepository::from_apk("tests/android/multi.apk", &Default::default()).unwrap();
         let mut expected = String::new();
@@ -383,12 +469,13 @@ mod tests {
                     .lower_class(loc.class_index)
                     .unwrap()];
                 pairs.gather(&mut classes, i, |n| order.iter().position(|s| *s == n));
-                let count = classes.len();
-                kotlin::include_owners(&repo, &mut classes).unwrap();
+                let owners = kotlin::OwnerCache::default()
+                    .resolve(&repo, &classes)
+                    .unwrap();
                 fragments
                     .push_shard(
-                        &classes[..count],
-                        &KotlinGroupContext::new(&classes),
+                        &classes,
+                        &KotlinGroupContext::with_owners(&classes, &owners),
                         |_| i == 1,
                         |unit| -> Result<()> {
                             results.push(unit);

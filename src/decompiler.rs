@@ -40,6 +40,8 @@ pub struct DecompileDiagnostic {
 #[derive(Debug, Clone)]
 pub struct DecompileOptions {
     pub language: DecompileLanguage,
+    /// Page APK DEX entries from private temporary files during decompilation.
+    pub low_memory: bool,
     pub max_class_size: u64,
     pub max_archive_size: u64,
     pub max_archive_entry_size: u64,
@@ -49,6 +51,7 @@ impl Default for DecompileOptions {
     fn default() -> Self {
         Self {
             language: DecompileLanguage::Auto,
+            low_memory: false,
             max_class_size: DEFAULT_MAX_CLASS_SIZE,
             max_archive_size: DEFAULT_MAX_ARCHIVE_SIZE,
             max_archive_entry_size: DEFAULT_MAX_ARCHIVE_ENTRY_SIZE,
@@ -509,8 +512,18 @@ pub(crate) fn enforce_size(actual: u64, limit: u64) -> Result<()> {
 }
 
 pub(crate) fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    read_sized(reader, 0, limit)
+}
+
+/// A size hint never replaces the limit on the actual number of bytes read.
+pub(crate) fn read_sized(reader: impl Read, size: u64, limit: u64) -> Result<Vec<u8>> {
+    enforce_size(size, limit)?;
     let mut reader: Take<_> = reader.take(limit.saturating_add(1));
     let mut bytes = Vec::new();
+    let capacity = usize::try_from(size).map_err(std::io::Error::other)?;
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(std::io::Error::other)?;
     reader.read_to_end(&mut bytes)?;
     enforce_size(bytes.len() as u64, limit)?;
     Ok(bytes)

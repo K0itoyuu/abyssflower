@@ -160,6 +160,16 @@ pub struct MethodIr {
 }
 
 impl MethodIr {
+    /// Trim only after folding, when the graph will be held for a whole shard.
+    pub(crate) fn compact(&mut self) {
+        self.parameters.shrink_to_fit();
+        self.handlers.shrink_to_fit();
+        self.blocks.shrink_to_fit();
+        for block in &mut self.blocks {
+            block.instructions.shrink_to_fit();
+        }
+    }
+
     pub(crate) fn needs_outer_bindings(&self) -> bool {
         if !self.handlers.is_empty() {
             return true;

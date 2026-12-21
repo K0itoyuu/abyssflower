@@ -791,6 +791,15 @@ impl<'a> RenderContext<'a> {
             queued[cfg.block_index(first)] = true;
         }
 
+        // Only Kotlin loop recovery reads local_values. A cycle must have
+        // at least one non-increasing edge, including exceptional edges.
+        let track_values = cfg.real_blocks().any(|b| {
+            b.succs
+                .iter()
+                .chain(&b.succ_exceptions)
+                .any(|&s| s != EXIT_BLOCK && s <= b.id)
+        });
+        let mut positions = LocalPositions::default();
         let mut iterations = 0usize;
         let limit = cfg.len().saturating_mul(32).max(32);
         while let Some(block_id) = queue.pop_front() {
@@ -800,8 +809,8 @@ impl<'a> RenderContext<'a> {
             }
             iterations += 1;
             let block = cfg.block(block_id);
-            let entry = entries.get(&block_id).cloned().unwrap_or_default();
-            let result = self.simulate_state(&block.instructions, &entry);
+            let entry = &entries[&block_id];
+            let result = self.simulate_state(&block.instructions, entry);
             let mut normal_stack = result.stack_out;
             if let Some(last) = block.last_insn() {
                 let pops = match last.opcode {
@@ -832,7 +841,9 @@ impl<'a> RenderContext<'a> {
             let mut exit_locals = entry.local_types.clone();
             let mut exit_values = entry.local_values.clone();
             for (slot, value, ty) in result.locals {
-                exit_values.insert(slot, value);
+                if track_values {
+                    exit_values.insert(slot, value);
+                }
                 if let Some(existing) = exit_locals.iter_mut().find(|(s, _, _)| *s == slot) {
                     existing.1 = ty;
                 } else {
@@ -854,6 +865,7 @@ impl<'a> RenderContext<'a> {
                     && merge_entry(
                         &mut entries,
                         &mut incoming_states,
+                        &mut positions,
                         block_id,
                         succ,
                         &normal,
@@ -888,6 +900,7 @@ impl<'a> RenderContext<'a> {
                 if merge_entry(
                     &mut entries,
                     &mut incoming_states,
+                    &mut positions,
                     block_id,
                     handler,
                     &exceptional,
@@ -1049,9 +1062,37 @@ fn instruction_local_load_slot(instruction: &Instruction) -> Option<u16> {
     }
 }
 
+/// Reused between joins. Positions are verified against the current slice so
+/// old slots need no clearing, including when a method uses sparse registers.
+#[derive(Default)]
+struct LocalPositions(Vec<usize>);
+
+impl LocalPositions {
+    fn index(&mut self, locals: &[(u16, JavaType, Option<String>)]) {
+        for (i, (slot, _, _)) in locals.iter().enumerate().rev() {
+            self.insert(*slot, i);
+        }
+    }
+
+    fn insert(&mut self, slot: u16, index: usize) {
+        let slot = usize::from(slot);
+        if slot >= self.0.len() {
+            self.0.resize(slot + 1, usize::MAX);
+        }
+        self.0[slot] = index;
+    }
+
+    fn find(&self, slot: u16, locals: &[(u16, JavaType, Option<String>)]) -> Option<usize> {
+        let i = *self.0.get(usize::from(slot))?;
+        (locals.get(i)?.0 == slot).then_some(i)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn merge_entry(
     entries: &mut HashMap<BlockId, BlockEntryState>,
     incoming_states: &mut HashMap<BlockId, BTreeMap<BlockId, Arc<BlockEntryState>>>,
+    positions: &mut LocalPositions,
     source: BlockId,
     block: BlockId,
     incoming: &Arc<BlockEntryState>,
@@ -1072,7 +1113,15 @@ fn merge_entry(
         entries.insert(block, first.clone());
         return true;
     }
-    let mut current = first.clone();
+    let mut current = BlockEntryState {
+        stack: first.stack.clone(),
+        local_types: first.local_types.clone(),
+        local_values: merge_local_values(cfg, block, &contributions),
+    };
+    let indexed = first.local_types.len() >= 24 || contributions.len() >= 4;
+    if indexed {
+        positions.index(&current.local_types);
+    }
     let switch_values = recover_switch_entry_values(entries, cfg, context, block, &contributions);
     let mut previous_sources = vec![first_source];
     let offset = cfg.block(block).start_offset;
@@ -1101,12 +1150,23 @@ fn merge_entry(
             }
         }
         for (slot, ty, name) in &right_state.local_types {
-            if let Some(existing) = current.local_types.iter_mut().find(|(s, _, _)| s == slot) {
-                existing.1 = merge_type(&existing.1, ty);
+            let position = if indexed {
+                positions.find(*slot, &current.local_types)
+            } else {
+                current.local_types.iter().position(|(s, _, _)| s == slot)
+            };
+            if let Some(i) = position {
+                let existing = &mut current.local_types[i];
+                if &existing.1 != ty {
+                    existing.1 = merge_type(&existing.1, ty);
+                }
                 if existing.2.is_none() {
                     existing.2.clone_from(name);
                 }
             } else {
+                if indexed {
+                    positions.insert(*slot, current.local_types.len());
+                }
                 current.local_types.push((*slot, ty.clone(), name.clone()));
             }
         }
@@ -1117,10 +1177,11 @@ fn merge_entry(
             slot.expr = expression;
         }
     }
-    current.local_values = merge_local_values(cfg, block, &contributions);
-    let changed = entries.get(&block) != Some(&current);
+    if entries.get(&block) == Some(&current) {
+        return false;
+    }
     entries.insert(block, current);
-    changed
+    true
 }
 
 fn merge_local_values(
@@ -1139,24 +1200,21 @@ fn merge_local_values(
     } else {
         contributions.iter().collect()
     };
-    let slots = relevant
+    let Some((_, first)) = relevant.first() else {
+        return HashMap::new();
+    };
+    // A slot present on every path must also occur on the first path.
+    first
+        .local_values
         .iter()
-        .flat_map(|(_, state)| state.local_values.keys().copied())
-        .collect::<HashSet<_>>();
-    let mut merged = HashMap::new();
-    for slot in slots {
-        let values = relevant
-            .iter()
-            .map(|(_, state)| state.local_values.get(&slot))
-            .collect::<Vec<_>>();
-        let Some(Some(first)) = values.first() else {
-            continue;
-        };
-        if values.iter().all(|value| *value == Some(*first)) {
-            merged.insert(slot, (*first).clone());
-        }
-    }
-    merged
+        .filter(|&(slot, value)| {
+            relevant
+                .iter()
+                .skip(1)
+                .all(|(_, state)| state.local_values.get(slot) == Some(value))
+        })
+        .map(|(&slot, value)| (slot, value.clone()))
+        .collect()
 }
 
 fn recover_switch_entry_values(

@@ -327,7 +327,7 @@ fn try_recover_loop(
         let scope = reachable_before(ctx, header, EXIT_BLOCK, all_blocks);
         let arms = region
             .into_iter()
-            .filter(|b| scope.contains(b))
+            .filter(|b| scope[ctx.cfg.block_index(*b)])
             .collect::<Vec<_>>();
         for &id in &arms {
             if ctx.cfg.block(id).succs.contains(&header) {
@@ -625,42 +625,41 @@ fn nearest_branch_convergence(
     fall_through: BlockId,
     all_blocks: &[BlockId],
 ) -> Option<BlockId> {
-    let allowed = all_blocks.iter().copied().collect::<HashSet<_>>();
-    let branch_distances = regular_reachable_distances(ctx, branch_target, &allowed);
-    let fall_distances = regular_reachable_distances(ctx, fall_through, &allowed);
-    let rpo_order = all_blocks
+    let mut allowed = vec![false; ctx.cfg.len()];
+    for &block in all_blocks {
+        allowed[ctx.cfg.block_index(block)] = true;
+    }
+    let branch = regular_reachable_distances(ctx, branch_target, &allowed);
+    let fall = regular_reachable_distances(ctx, fall_through, &allowed);
+    // min_by_key preserves the first block in RPO when distances tie.
+    all_blocks
         .iter()
-        .enumerate()
-        .map(|(index, block)| (*block, index))
-        .collect::<HashMap<_, _>>();
-
-    branch_distances
-        .iter()
-        .filter_map(|(block, branch_distance)| {
-            let fall_distance = fall_distances.get(block)?;
-            Some((
-                *block,
-                (*branch_distance).max(*fall_distance),
-                *branch_distance + *fall_distance,
-                rpo_order.get(block).copied().unwrap_or(usize::MAX),
-            ))
+        .copied()
+        .filter_map(|block| {
+            let i = ctx.cfg.block_index(block);
+            let (left, right) = (branch[i], fall[i]);
+            if left == usize::MAX || right == usize::MAX {
+                return None;
+            }
+            Some((block, left.max(right), left + right))
         })
-        .min_by_key(|(_, maximum, total, rpo)| (*maximum, *total, *rpo))
-        .map(|(block, _, _, _)| block)
+        .min_by_key(|&(_, maximum, total)| (maximum, total))
+        .map(|(block, _, _)| block)
 }
 
 fn regular_reachable_distances(
     ctx: &RecoveryCtx<'_>,
     start: BlockId,
-    allowed: &HashSet<BlockId>,
-) -> HashMap<BlockId, usize> {
-    let mut distances = HashMap::new();
+    allowed: &[bool],
+) -> Vec<usize> {
+    let mut distances = vec![usize::MAX; ctx.cfg.len()];
     let mut queue = VecDeque::from([(start, 0usize)]);
     while let Some((block, distance)) = queue.pop_front() {
-        if block == EXIT_BLOCK || !allowed.contains(&block) || distances.contains_key(&block) {
+        let index = ctx.cfg.block_index(block);
+        if block == EXIT_BLOCK || !allowed[index] || distances[index] != usize::MAX {
             continue;
         }
-        distances.insert(block, distance);
+        distances[index] = distance;
         for successor in &ctx.cfg.block(block).succs {
             queue.push_back((*successor, distance + 1));
         }
@@ -675,15 +674,18 @@ fn reachable_before(
     start: BlockId,
     stop: BlockId,
     all_blocks: &[BlockId],
-) -> HashSet<BlockId> {
-    let all_set: HashSet<BlockId> = all_blocks.iter().copied().collect();
-    let mut visited = HashSet::new();
+) -> Vec<bool> {
+    let mut allowed = vec![false; ctx.cfg.len()];
+    for &b in all_blocks {
+        allowed[ctx.cfg.block_index(b)] = true;
+    }
+    let mut visited = vec![false; ctx.cfg.len()];
     let mut stack = vec![start];
     while let Some(bid) = stack.pop() {
-        if bid == stop || bid == EXIT_BLOCK || !all_set.contains(&bid) {
+        if bid == stop || bid == EXIT_BLOCK || !allowed[ctx.cfg.block_index(bid)] {
             continue;
         }
-        if !visited.insert(bid) {
+        if std::mem::replace(&mut visited[ctx.cfg.block_index(bid)], true) {
             continue;
         }
         let block = ctx.cfg.block(bid);
@@ -723,7 +725,7 @@ fn collect_path_blocks(
     all_blocks
         .iter()
         .copied()
-        .filter(|b| reachable.contains(b))
+        .filter(|b| reachable[ctx.cfg.block_index(*b)])
         .collect()
 }
 
