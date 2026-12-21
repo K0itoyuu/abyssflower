@@ -1,0 +1,2 @@
+-keep,allowoptimization class fixture.AndroidFlow { *; }
+-dontwarn **

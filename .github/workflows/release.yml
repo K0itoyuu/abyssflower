@@ -150,7 +150,10 @@ jobs:
           import hashlib
           from pathlib import Path
 
+          import shutil
           directory = Path('dist')
+          for name in ('LICENSE', 'THIRD_PARTY_NOTICES.txt'):
+              shutil.copyfile(name, directory / name)
           files = sorted(path for path in directory.iterdir() if path.is_file())
           checksums = ''.join(
               f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n'

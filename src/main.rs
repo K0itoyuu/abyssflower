@@ -10,9 +10,9 @@ use clap::{ArgGroup, Parser};
 
 #[derive(Debug, Parser)]
 #[command(version, about, arg_required_else_help = true)]
-#[command(group(ArgGroup::new("language").args(["java", "kotlin", "auto"]).multiple(false)))]
+#[command(group(ArgGroup::new("language").args(["java", "kotlin", "auto", "smali"]).multiple(false)))]
 struct Cli {
-    /// Class files or directories to decompile.
+    /// Class files, directories, a DEX, CompactDEX or an APK to decompile.
     #[arg(value_name = "INPUT", num_args = 0.., conflicts_with = "jar")]
     files: Vec<PathBuf>,
 
@@ -40,7 +40,7 @@ struct Cli {
     #[arg(long, value_name = "ENTRY", requires = "jar")]
     entry: Option<String>,
 
-    /// Maximum uncompressed class size in bytes.
+    /// Maximum class, DEX or combined CompactDEX input size in bytes.
     #[arg(long, default_value_t = DEFAULT_MAX_CLASS_SIZE, conflicts_with = "mcp")]
     max_class_size: u64,
 
@@ -55,6 +55,26 @@ struct Cli {
         conflicts_with = "mcp"
     )]
     max_archive_entry_size: u64,
+
+    /// Supply the separate shared data section of a CompactDEX file.
+    #[arg(long, value_name="FILE", requires="files", conflicts_with_all=["jar","resources","mcp"])]
+    cdex_data: Option<PathBuf>,
+
+    /// Emit Dalvik disassembly for a DEX, CompactDEX or APK.
+    #[arg(long, conflicts_with = "mcp")]
+    smali: bool,
+
+    /// List the classes of one DEX, CompactDEX or APK.
+    #[arg(long, conflicts_with_all=["mcp","language","class","output","resources","jar"])]
+    list_classes: bool,
+
+    /// Select a class by descriptor, dotted or slash-separated name.
+    #[arg(long, conflicts_with_all=["mcp","resources","jar"])]
+    class: Option<String>,
+
+    /// Decode an APK's manifest, resource XML and resource table.
+    #[arg(long, conflicts_with_all=["mcp","language","jar"])]
+    resources: bool,
 
     /// Start the MCP server over stdio.
     #[arg(long, conflicts_with_all = ["files", "jar", "entry", "output"])]
@@ -84,7 +104,9 @@ fn main() -> ExitCode {
         }
     }
 
-    let language = if cli.java {
+    let language = if cli.smali {
+        DecompileLanguage::Smali
+    } else if cli.java {
         DecompileLanguage::Java
     } else if cli.kotlin {
         DecompileLanguage::Kotlin
@@ -105,6 +127,41 @@ fn main() -> ExitCode {
         }
     };
 
+    let android = cli.files.iter().any(|p| {
+        matches!(
+            p.extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("dex" | "cdex" | "apk")
+        )
+    });
+    if android
+        || cli.cdex_data.is_some()
+        || cli.smali
+        || cli.list_classes
+        || cli.class.is_some()
+        || cli.resources
+    {
+        let [path] = cli.files.as_slice() else {
+            eprintln!("Error: specify a single DEX, CompactDEX or APK");
+            return ExitCode::from(2);
+        };
+        let apk = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+        if !android || (cli.resources && !apk) {
+            eprintln!("Error: expected DEX, CompactDEX or APK input (--resources requires APK)");
+            return ExitCode::from(2);
+        }
+        return match android_input(&cli, path, &decompiler, &mut writer) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut failed = false;
     if let Some(jar) = &cli.jar {
         if let Some(entry) = &cli.entry {
@@ -197,9 +254,49 @@ fn main() -> ExitCode {
     }
 }
 
+fn android_input(
+    cli: &Cli,
+    path: &Path,
+    decompiler: &Decompiler,
+    writer: &mut OutputWriter,
+) -> Result<()> {
+    use abyssflower_lib::{dex::resources::AndroidResources, DexRepository};
+    let options = decompiler.options();
+    if cli.resources {
+        return AndroidResources::open(path, options)?.emit(|name, text| {
+            if writer.directory.is_some() {
+                let path = writer.write_relative(Path::new(name), text)?;
+                eprintln!("Wrote {}", path.display());
+            } else {
+                println!("// {name}\n{text}");
+            }
+            Ok(())
+        });
+    }
+    let repository = if let Some(data) = &cli.cdex_data {
+        DexRepository::from_compact(path, data, options)?
+    } else {
+        DexRepository::open(path, options)?
+    };
+    if cli.list_classes {
+        for name in repository.class_names() {
+            println!("{}", name.replace('/', "."));
+        }
+        return Ok(());
+    }
+    repository.decompile_into(options.language, cli.class.as_deref(), |output| {
+        if writer.directory.is_none() {
+            let prefix = if cli.smali { "#" } else { "//" };
+            println!("{prefix} {}", output.class_name);
+        }
+        writer.emit(&output, None)
+    })
+}
+
 struct OutputWriter {
     directory: Option<(PathBuf, cap_std::fs::Dir)>,
     created_directories: std::collections::HashSet<PathBuf>,
+    written: std::collections::HashSet<String>,
 }
 
 impl OutputWriter {
@@ -216,6 +313,7 @@ impl OutputWriter {
         Ok(Self {
             directory,
             created_directories: Default::default(),
+            written: Default::default(),
         })
     }
 
@@ -236,8 +334,25 @@ impl OutputWriter {
     }
 
     fn write(&mut self, output: &DecompileOutput) -> Result<PathBuf> {
-        let (root, directory) = self.directory.as_ref().unwrap();
         let relative = output_path(Path::new(""), output)?;
+        self.write_relative(&relative, &output.source)
+    }
+
+    // Case-distinct JVM names can resolve to the same file on Windows.
+    // Keep the Java basename intact (public classes must match their file).
+    fn unique_relative(&mut self, relative: &Path) -> PathBuf {
+        let mut path = relative.to_owned();
+        let mut n = 0;
+        while !self.written.insert(path.to_string_lossy().to_lowercase()) {
+            n += 1;
+            path = PathBuf::from(format!("__collision_{n}")).join(relative);
+        }
+        path
+    }
+    fn write_relative(&mut self, relative: &Path, text: &str) -> Result<PathBuf> {
+        let unique = self.unique_relative(relative);
+        let relative = unique.as_path();
+        let (root, directory) = self.directory.as_ref().unwrap();
         if let Some(parent) = relative.parent() {
             if !self.created_directories.contains(parent) {
                 directory.create_dir_all(parent)?;
@@ -246,8 +361,8 @@ impl OutputWriter {
         }
         let mut options = cap_std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
-        let mut file = directory.open_with(&relative, &options)?;
-        file.write_all(output.source.as_bytes())?;
+        let mut file = directory.open_with(relative, &options)?;
+        file.write_all(text.as_bytes())?;
         Ok(root.join(relative))
     }
 }
@@ -267,6 +382,7 @@ fn output_path(dir: &Path, output: &DecompileOutput) -> Result<PathBuf> {
         } else {
             let extension = match output.language {
                 DecompileLanguage::Kotlin => "kt",
+                DecompileLanguage::Smali => "smali",
                 _ => "java",
             };
             path.push(format!("{part}.{extension}"));
@@ -288,6 +404,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn case_distinct_classes_keep_both_contents_and_basenames() {
+        let root = std::env::temp_dir().join(format!("abyssflower-case-{}", std::process::id()));
+        let mut writer = OutputWriter::new(Some(&root)).unwrap();
+        let mut upper = output("pkg/R");
+        upper.source = "class R {}".into();
+        let mut lower = output("pkg/r");
+        lower.source = "class r {}".into();
+        let first = writer.write(&upper).unwrap();
+        let next = writer.write(&lower).unwrap();
+        assert_eq!(std::fs::read_to_string(first).unwrap(), upper.source);
+        assert_eq!(std::fs::read_to_string(&next).unwrap(), lower.source);
+        assert!(next.ends_with("pkg/r.java"));
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn output_path_stays_below_root() {
         let output = output("pkg/sub/Foo");

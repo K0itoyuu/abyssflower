@@ -323,6 +323,36 @@ impl<'a> RenderContext<'a> {
         self
     }
 
+    /// These joins are candidates for source-level conditional expressions.
+    pub(crate) fn has_stack_join(&self, cfg: &Cfg) -> bool {
+        cfg.real_blocks().any(|b| {
+            b.preds.len() > 1
+                && self
+                    .block_entries
+                    .get(&b.id)
+                    .is_some_and(|s| !s.stack.is_empty())
+        })
+    }
+
+    pub fn with_blocks(mut self, cfg: &Cfg) -> Self {
+        self.block_instructions = cfg
+            .real_blocks()
+            .map(|b| (b.id, b.instructions.clone()))
+            .collect();
+        self
+    }
+
+    pub fn block_code(&self, id: BlockId) -> &[Instruction] {
+        self.block_instructions
+            .get(&id)
+            .map_or(&[], |insns| &insns[..])
+    }
+
+    pub fn statement_code(&self, stmt: &crate::ir::stmt::BlockStmt) -> &[Instruction] {
+        let code = self.block_code(stmt.block_id);
+        &code[..code.len().saturating_sub(usize::from(stmt.prefix_only))]
+    }
+
     /// Compute verifier-style entry states for every basic block. This is
     /// deliberately expression-aware: identical predecessor values survive a
     /// merge, while conflicting values become an explicit phi placeholder.
@@ -334,10 +364,7 @@ impl<'a> RenderContext<'a> {
     /// Expression recovery needs verifier states, but no lexical declarations.
     pub fn with_cfg_entries(mut self, cfg: &Cfg) -> Self {
         self.block_entries = self.compute_block_entries(cfg);
-        self.block_instructions = cfg
-            .real_blocks()
-            .map(|block| (block.id, block.instructions.clone()))
-            .collect();
+        self = self.with_blocks(cfg);
         self.block_successors = cfg
             .real_blocks()
             .map(|block| (block.id, block.succs.clone()))
@@ -1373,6 +1400,26 @@ fn block_at_offset(cfg: &Cfg, offset: u32) -> Option<BlockId> {
         .map(|block| block.id)
 }
 
+// Dataflow revisits joins until the entry state stabilizes. A loop-carried
+// value cannot be recursively represented by a conditional expression.
+// Bound speculative expression trees before cloning them into successors.
+fn merge_fits(expressions: &[&Expr]) -> bool {
+    const MAX_JOIN_NODES: usize = 256;
+    let mut nodes = 0;
+    let mut unresolved = false;
+    for expr in expressions {
+        expr.visit(&mut |e| {
+            nodes += 1;
+            if matches!(e, Expr::Opaque { opcode: 0, .. }) {
+                unresolved = true;
+            }
+        });
+        if unresolved || nodes > MAX_JOIN_NODES {
+            return false;
+        }
+    }
+    true
+}
 fn merge_branch_values(
     entries: &HashMap<BlockId, BlockEntryState>,
     cfg: &Cfg,
@@ -1383,6 +1430,9 @@ fn merge_branch_values(
 ) -> Option<Expr> {
     let (left_sources, left) = left;
     let (right_source, right) = right;
+    if !merge_fits(&[left, right]) {
+        return None;
+    }
     let (head, left_when_taken) = left_sources
         .iter()
         .filter(|source| **source != right_source)
@@ -1397,6 +1447,9 @@ fn merge_branch_values(
     let entry = entries.get(&head).cloned().unwrap_or_default();
     let result = context.simulate_state(&block.instructions[..branch_index], &entry);
     let condition = render_branch_condition(branch.opcode, &result.stack_out)?;
+    if !merge_fits(&[&condition, left, right]) {
+        return None;
+    }
     let (then_expr, else_expr) = if left_when_taken {
         (left.clone(), right.clone())
     } else {
@@ -1495,7 +1548,7 @@ pub(crate) fn render_branch_condition(opcode: u8, stack: &[SlotInfo]) -> Option<
     use crate::classfile::opcodes::opc;
 
     let top = stack.last()?;
-    if top.ty == JavaType::BOOLEAN {
+    if top.ty == JavaType::BOOLEAN && matches!(opcode, opc::ifeq | opc::ifne) {
         return Some(match opcode {
             opc::ifeq => Expr::UnOp(UnOp::BoolNot, Box::new(top.expr.clone())),
             opc::ifne => top.expr.clone(),

@@ -597,10 +597,10 @@ impl Eq for ConstValue {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalVarExpr {
-    /// JVM local-variable slot index.
+    /// Method-local identity, assigned by the stack or register frontend.
     pub slot: u16,
     /// Inferred or declared type.
     pub ty: JavaType,
-    /// Debug name from LocalVariableTable, if available.
+    /// Source or debug name, if available.
     pub name: Option<String>,
 }

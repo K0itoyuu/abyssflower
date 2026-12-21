@@ -135,6 +135,15 @@ pub struct ConstantPool {
 }
 
 impl ConstantPool {
+    /// Resolved entries in the order assigned by a bytecode frontend.
+    pub(crate) fn from_resolved(entries: Vec<CpEntry>) -> Self {
+        Self {
+            entries: std::iter::once(None)
+                .chain(entries.into_iter().map(Some))
+                .collect(),
+        }
+    }
+
     /// Parse the constant pool from the class file cursor.
     /// The cursor must be positioned right after the class file magic+version,
     /// i.e., at the `constant_pool_count` field.

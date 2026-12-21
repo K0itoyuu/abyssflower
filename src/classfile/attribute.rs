@@ -110,6 +110,8 @@ pub struct StackMapTable {
 #[derive(Debug, Clone)]
 pub enum Attribute {
     Code(CodeAttribute),
+    /// Resolved body supplied by a register frontend.
+    MethodIr(std::sync::Arc<crate::ir::MethodIr>),
     ConstantValue(ConstantValueAttribute),
     Exceptions(ExceptionsAttribute),
     InnerClasses(Vec<InnerClassInfo>),

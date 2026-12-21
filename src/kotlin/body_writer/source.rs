@@ -165,7 +165,7 @@ impl SourceSymbols<'_> {
                     }
                 }
             }
-            if owner == "kotlin/jvm/internal/Intrinsics" && name == "areEqual" {
+            if owner == "kotlin/jvm/internal/Intrinsics" && name == "areEqual" && args.len() == 2 {
                 *expression = Expr::BinOp(
                     BinOp::Eq,
                     Box::new(args[0].clone()),
@@ -185,6 +185,14 @@ impl SourceSymbols<'_> {
                 ) {
                     *expression = object;
                 }
+            }
+            Expr::Cast(CastKind::CheckCast, ty, value)
+                if ty.class_name.as_deref() == Some("kotlin/jvm/functions/Function0")
+                    && matches!(value.as_ref(), Expr::Invoke { args, .. } if args.iter().any(|arg| {
+                        matches!(arg, Expr::InvokeDynamic { lambda_body: Some(_), .. })
+                    })) =>
+            {
+                *expression = value.as_ref().clone();
             }
             Expr::Cast(CastKind::CheckCast, ty, value)
                 if ty.class_name.as_deref() == Some("java/util/Collection")
@@ -238,10 +246,13 @@ impl SourceSymbols<'_> {
                 if name.ends_with("$default") {
                     if let Some(call) = self.default_call(owner, name, descriptor, args) {
                         *expression = call;
-                        return;
                     }
+                    return;
                 }
                 if let Some((property, setter)) = self.property(owner, name, descriptor) {
+                    if setter && args.is_empty() {
+                        return;
+                    }
                     let value = setter.then(|| Box::new(args[0].clone()));
                     let source_owner = self.source_owner(owner);
                     *expression = Expr::Field {
@@ -271,6 +282,9 @@ impl SourceSymbols<'_> {
                     });
                     if let Some(function) = function {
                         if function.receiver_type.is_some() {
+                            if args.is_empty() {
+                                return;
+                            }
                             *object = Some(Box::new(args.remove(0)));
                         }
                         *name = function.name.clone();
@@ -305,6 +319,9 @@ impl SourceSymbols<'_> {
     ) -> Option<Expr> {
         let name = name.strip_suffix("$default")?;
         let stub = MethodDescriptor::parse(descriptor).ok()?;
+        if args.len() != stub.params.len() {
+            return None;
+        }
         let metadata = self.group.metadata(owner)?;
         let functions = metadata
             .class
@@ -332,7 +349,14 @@ impl SourceSymbols<'_> {
                 let target = MethodDescriptor::parse(&method.descriptor).ok()?;
                 let dispatch = usize::from(!method.is_static());
                 let masks = function.value_parameters.len().div_ceil(32);
-                let matches = stub.return_type == target.return_type
+                // R8 can remove parameters while retaining older metadata.
+                // Only reconstruct a default call if the descriptor still has
+                // the complete receiver, argument and continuation layout.
+                let params = function.value_parameters.len()
+                    + usize::from(function.receiver_type.is_some())
+                    + usize::from(function.flags.is_suspend());
+                let matches = target.params.len() == params
+                    && stub.return_type == target.return_type
                     && stub.params.len() == dispatch + target.params.len() + masks + 1
                     && stub.params[dispatch..dispatch + target.params.len()] == target.params
                     && stub.params[dispatch + target.params.len()..stub.params.len() - 1]
@@ -351,12 +375,12 @@ impl SourceSymbols<'_> {
         let mut omitted = false;
         let mut values = Vec::new();
         for (index, parameter) in function.value_parameters.iter().enumerate() {
-            let mask = int_constant(&args[first_mask + index / 32])?;
+            let mask = int_constant(args.get(first_mask + index / 32)?)?;
             if mask & (1 << (index % 32)) != 0 {
                 omitted = true;
                 continue;
             }
-            let value = args[first_value + index].clone();
+            let value = args.get(first_value + index)?.clone();
             values.push(if omitted {
                 Expr::Assign {
                     lhs: Box::new(Expr::Name(kotlin_identifier(&parameter.name))),
@@ -367,9 +391,9 @@ impl SourceSymbols<'_> {
             });
         }
         let object = if extension != 0 {
-            Some(Box::new(args[dispatch].clone()))
+            Some(Box::new(args.get(dispatch)?.clone()))
         } else if dispatch != 0 {
-            Some(Box::new(args[0].clone()))
+            Some(Box::new(args.first()?.clone()))
         } else {
             None
         };
@@ -436,5 +460,36 @@ impl SourceSymbols<'_> {
             }
             None
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_stub_with_stale_metadata_keeps_its_original_arguments() {
+        let mut class=ClassFile::parse(include_bytes!("../../../tests/kotlin_classes/default_arguments/ExtentionFunctionWithOneDefArgKt.class")).unwrap();
+        let owner = class.this_class.clone();
+        // Simulate an optimizer dropping the two source parameters while
+        // preserving the receiver, mask, marker and original metadata.
+        let target = class.methods.iter_mut().find(|m| m.name == "foo").unwrap();
+        target.descriptor = "(I)I".into();
+        let group = KotlinGroupContext::new(std::slice::from_ref(&class));
+        let call = Expr::Invoke {
+            kind: InvokeKind::Static,
+            owner: owner.clone(),
+            name: "foo$default".into(),
+            descriptor: "(IILjava/lang/Object;)I".into(),
+            object: None,
+            args: vec![
+                Expr::Name("receiver".into()),
+                Expr::Name("mask".into()),
+                Expr::Null,
+            ],
+        };
+        let mut result = call.clone();
+        resolve_expression(&mut result, &owner, &group);
+        assert_eq!(result, call);
     }
 }

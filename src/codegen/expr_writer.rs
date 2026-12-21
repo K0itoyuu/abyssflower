@@ -112,6 +112,41 @@ fn write_expr(expr: &Expr, parent_prec: u8, output: &mut String) {
         output.push('(');
     }
     match expr {
+        Expr::BinOp(BinOp::LCmp, left, right) => {
+            output.push_str("Long.compare(");
+            write_expr(left, 15, output);
+            output.push_str(", ");
+            write_expr(right, 15, output);
+            output.push(')');
+        }
+        Expr::BinOp(
+            op @ (BinOp::FCmpG | BinOp::FCmpL | BinOp::DCmpG | BinOp::DCmpL),
+            left,
+            right,
+        ) => {
+            // cmpl and cmpg differ on NaN. Both consider signed zero equal.
+            // Capture nontrivial operands exactly once, in evaluation order.
+            let greater = matches!(op, BinOp::FCmpG | BinOp::DCmpG);
+            let simple = |e: &Expr| matches!(e, Expr::LocalVar(_) | Expr::Const(_));
+            let inline = simple(left) && simple(right);
+            let (a, b) = if inline {
+                (render_expr(left), render_expr(right))
+            } else {
+                output.push_str(
+                    "((java.util.function.ToIntBiFunction<Double, Double>) (($cmpA, $cmpB) -> ",
+                );
+                ("$cmpA.doubleValue()".into(), "$cmpB.doubleValue()".into())
+            };
+            let (test, yes, no) = if greater { ("<", -1, 1) } else { (">", 1, -1) };
+            output.push_str(&format!("({a} == {b} ? 0 : {a} {test} {b} ? {yes} : {no})"));
+            if !inline {
+                output.push_str(")).applyAsInt((double) ");
+                write_expr(left, 1, output);
+                output.push_str(", (double) ");
+                write_expr(right, 1, output);
+                output.push(')');
+            }
+        }
         Expr::BinOp(op, left, right) => {
             write_expr(left, op.precedence(), output);
             output.push(' ');
@@ -444,15 +479,17 @@ fn render_expr_inner(expr: &Expr) -> String {
                 return format!("new {}[]{{{}}}", render_type(type_), inner.join(", "));
             }
             let dims_str = dimensions.iter().map(render_expr).collect::<Vec<_>>();
-            match kind {
-                NewKind::PrimitiveArray { .. } | NewKind::RefArray => {
-                    format!("new {}[{}]", render_type(type_), dims_str.join("]["))
-                }
-                NewKind::MultiArray { .. } => {
-                    format!("new {}[{}]", render_type(type_), dims_str.join("]["))
-                }
-                NewKind::Object => format!("new {}()", render_type(type_)),
+            if matches!(kind, NewKind::Object) {
+                return format!("new {}()", render_type(type_));
             }
+            let mut element = type_.clone();
+            let trailing = "[]".repeat(element.array_dim as usize);
+            element.array_dim = 0;
+            format!(
+                "new {}[{}]{trailing}",
+                render_type(&element),
+                dims_str.join("][")
+            )
         }
 
         // ── misc ──────────────────────────────────────────────────────
@@ -489,6 +526,36 @@ fn render_expr_inner(expr: &Expr) -> String {
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
+pub(crate) fn quoted_string(text: &str, kotlin: bool) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(text.len() + 2);
+    result.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => result.push_str("\\\\"),
+            '"' => result.push_str("\\\""),
+            '$' if kotlin => result.push_str("\\$"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            c if c.is_control() => write!(result, "\\u{:04x}", c as u32).unwrap(),
+            _ => result.push(c),
+        }
+    }
+    result.push('"');
+    result
+}
+pub(crate) fn char_literal(value: u16) -> String {
+    match value {
+        10 => "'\\n'".into(),
+        13 => "'\\r'".into(),
+        9 => "'\\t'".into(),
+        39 => "'\\''".into(),
+        92 => "'\\\\'".into(),
+        32..=126 => format!("'{}'", value as u8 as char),
+        _ => format!("'\\u{value:04x}'"),
+    }
+}
 fn render_const(c: &ConstExpr) -> String {
     match &c.value {
         ConstValue::Int(v) => {
@@ -498,8 +565,8 @@ fn render_const(c: &ConstExpr) -> String {
                 } else {
                     "true".into()
                 }
-            } else if c.ty == JavaType::CHAR && *v >= 32 && *v < 127 {
-                format!("'{}'", *v as u8 as char)
+            } else if c.ty == JavaType::CHAR {
+                char_literal(*v as u16)
             } else {
                 v.to_string()
             }
@@ -507,7 +574,13 @@ fn render_const(c: &ConstExpr) -> String {
         ConstValue::Long(v) => format!("{}L", v),
         ConstValue::Float(v) => format!("{}f", v),
         ConstValue::Double(v) => format!("{}d", v),
-        ConstValue::StringRef(s) => format!("\"{}\"", s.replace('"', "\\\"").replace('\n', "\\n")),
+        ConstValue::StringRef(s) => quoted_string(s, false),
+        ConstValue::ClassRef(s) if s.starts_with('[') => {
+            let ty = crate::types::descriptor::parse_field_descriptor(s)
+                .map(|(ty, _)| ty.to_string())
+                .unwrap_or_else(|_| "Object[]".into());
+            format!("{ty}.class")
+        }
         ConstValue::ClassRef(s) => format!("{}.class", simple_name(s)),
         ConstValue::Null => "null".into(),
     }

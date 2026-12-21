@@ -152,3 +152,38 @@ pub unsafe extern "C" fn abyssflower_decompile_jar_entry(
         Err(_) => ptr::null_mut(),
     }
 }
+
+/// Return one Android source unit. Set `smali` to 1 for Dalvik disassembly,
+/// or 0 for automatic Kotlin/Java selection. Free with `abyssflower_free`.
+///
+/// # Safety
+/// Both strings must be valid NUL-terminated UTF-8 strings for this call.
+#[no_mangle]
+pub unsafe extern "C" fn abyssflower_decompile_android_class(
+    path: *const c_char,
+    class_name: *const c_char,
+    smali: u8,
+) -> *mut c_char {
+    if path.is_null() || class_name.is_null() {
+        return ptr::null_mut();
+    }
+    let (Ok(path), Ok(class_name)) = (
+        std::ffi::CStr::from_ptr(path).to_str(),
+        std::ffi::CStr::from_ptr(class_name).to_str(),
+    ) else {
+        return ptr::null_mut();
+    };
+    let language = match smali {
+        0 => DecompileLanguage::Auto,
+        1 => DecompileLanguage::Smali,
+        _ => return ptr::null_mut(),
+    };
+    Decompiler::new(DecompileOptions {
+        language,
+        ..Default::default()
+    })
+    .decompile_android_class(path, class_name)
+    .ok()
+    .and_then(|out| CString::new(out.source).ok())
+    .map_or(ptr::null_mut(), CString::into_raw)
+}

@@ -107,6 +107,19 @@ impl Method {
         self.name == "<clinit>"
     }
 
+    pub fn has_body(&self) -> bool {
+        self.attributes
+            .iter()
+            .any(|a| matches!(a, Attribute::Code(_) | Attribute::MethodIr(_)))
+    }
+
+    pub fn ir(&self) -> Option<&crate::ir::MethodIr> {
+        self.attributes.iter().find_map(|a| match a {
+            Attribute::MethodIr(ir) => Some(ir.as_ref()),
+            _ => None,
+        })
+    }
+
     /// Find the Code attribute for this method, if any.
     pub fn code(&self) -> Option<&crate::classfile::attribute::CodeAttribute> {
         for attr in &self.attributes {

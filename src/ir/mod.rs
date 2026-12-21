@@ -1,3 +1,8 @@
+mod jvm;
+pub mod method;
+pub use method::{Exit, Handler, IrBlock, IrInstruction, MethodIr, Value};
+pub mod terminator;
+pub use terminator::Terminator;
 pub mod expr;
 pub mod recovery;
 pub mod stack_sim;

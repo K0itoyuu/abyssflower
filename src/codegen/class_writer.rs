@@ -31,7 +31,7 @@ fn render_element_value(v: &ElementValue) -> String {
         ElementValue::Long(l) => format!("{}L", l),
         ElementValue::Short(i) => format!("(short){}", i),
         ElementValue::Boolean(b) => b.to_string(),
-        ElementValue::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        ElementValue::String(s) => super::expr_writer::quoted_string(s, false),
         ElementValue::ClassInfo(c) => {
             let name = c.trim_start_matches('L').trim_end_matches(';');
             format!("{}.class", name.replace('/', "."))
@@ -109,38 +109,52 @@ fn collect_imports(cf: &ClassFile) -> BTreeSet<String> {
 
     let mut imports = BTreeSet::new();
 
-    for entry in cf.constant_pool.entries() {
-        let name = match entry {
-            CpEntry::Class(n) => n.as_ref(),
-            CpEntry::Fieldref(mr) | CpEntry::Methodref(mr) | CpEntry::InterfaceMethodref(mr) => {
-                mr.class_name.as_ref()
-            }
-            _ => continue,
-        };
+    let mut collect = |name: &str| {
         // Skip arrays, primitives, the class itself
         if name.starts_with('[') || !name.contains('/') {
-            continue;
+            return;
         }
         if name == cf.this_class {
-            continue;
+            return;
         }
         // Skip java.lang.*
         if name.starts_with("java/lang/") && !name["java/lang/".len()..].contains('/') {
-            continue;
+            return;
         }
         // Skip java.lang.invoke.* — these are implementation details of invokedynamic
         // (StringConcatFactory, MethodHandles, LambdaMetafactory, etc.) that we desugar
         // into readable Java source.  Importing them just creates noise.
         if name.starts_with("java/lang/invoke/") {
-            continue;
+            return;
         }
         // Skip same-package types
         let pkg = name.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if pkg == this_pkg {
-            continue;
+            return;
         }
 
-        imports.insert(name.replace('/', "."));
+        imports.insert(crate::types::java_type::binary_name_to_source(name));
+    };
+    for entry in cf.constant_pool.entries() {
+        match entry {
+            CpEntry::Class(name) => collect(name),
+            CpEntry::Fieldref(mr) | CpEntry::Methodref(mr) | CpEntry::InterfaceMethodref(mr) => {
+                collect(&mr.class_name)
+            }
+            _ => {}
+        }
+    }
+    // A register method has resolved members directly in its expression tree.
+    for body in cf.methods.iter().filter_map(Method::ir) {
+        for expr in body.blocks.iter().flat_map(|block| block.expressions()) {
+            expr.visit(&mut |e| match e {
+                crate::ir::Expr::Invoke { owner, .. } | crate::ir::Expr::Field { owner, .. } => {
+                    collect(owner)
+                }
+                crate::ir::Expr::New { class_name, .. } => collect(class_name),
+                _ => {}
+            });
+        }
     }
 
     // Annotation types live in the constant pool as UTF-8 descriptors, not
@@ -278,7 +292,13 @@ pub fn render_class(cf: &ClassFile) -> String {
         }
     }
 
+    if interface_holder(cf) {
+        render_interface_holder(cf, &lambda_bootstrap, &mut w);
+    }
     for m in &cf.methods {
+        if m.is_static_init() && interface_holder(cf) {
+            continue;
+        }
         w.line("");
         render_method(m, cf, &lambda_bootstrap, &mut w);
     }
@@ -403,11 +423,18 @@ pub(crate) fn build_lambda_bootstrap(cf: &ClassFile) -> HashMap<u16, LambdaBoots
             else {
                 continue;
             };
-            let Some(code) = method.code() else {
+            let raw_body = if let Some(ir) = method.ir() {
+                let Some(body) =
+                    java_ir_body(ir, cf, &method_param_display_names(method), &previous)
+                else {
+                    continue;
+                };
+                body
+            } else if let Some(code) = method.code() {
+                decompile_lambda_body(method, code, cf, &previous)
+            } else {
                 continue;
             };
-
-            let raw_body = decompile_lambda_body(method, code, cf, &previous);
             let impl_md =
                 MethodDescriptor::parse(&target.impl_desc).unwrap_or_else(|_| MethodDescriptor {
                     params: vec![],
@@ -473,7 +500,10 @@ fn build_class_declaration(cf: &ClassFile) -> String {
         "class"
     };
 
-    let simple = cf.this_class.rsplit('/').next().unwrap_or(&cf.this_class);
+    let simple = sanitize_java_identifier(
+        cf.this_class.rsplit('/').next().unwrap_or(&cf.this_class),
+        "Unnamed",
+    );
 
     // Generic signature if available — validate against bytecode before using
     let mut extends_str = String::new();
@@ -548,7 +578,13 @@ fn build_class_declaration(cf: &ClassFile) -> String {
                 kw,
                 cf.interfaces
                     .iter()
-                    .map(|i| simple_name(i))
+                    .map(
+                        |i| if cf.is_synthetic() && cf.methods.iter().any(|m| m.ir().is_some()) {
+                            i.replace('/', ".")
+                        } else {
+                            simple_name(i)
+                        }
+                    )
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -620,6 +656,62 @@ fn should_skip_field(f: &Field) -> bool {
     false
 }
 
+// Java interfaces require field initializers and cannot contain a static
+// block. Put executable initialization in a nested holder, redirecting the
+// original bytecode's field accesses there to preserve evaluation order.
+fn interface_holder(cf: &ClassFile) -> bool {
+    cf.is_interface()
+        && cf
+            .methods
+            .iter()
+            .any(|m| m.is_static_init() && m.ir().is_some())
+}
+fn render_interface_holder(
+    cf: &ClassFile,
+    lambdas: &HashMap<u16, LambdaBootstrap>,
+    w: &mut IndentWriter,
+) {
+    w.line("final class __StaticFields {");
+    w.indent();
+    for field in &cf.fields {
+        if field.is_static() && field_constant_value_with_pool(field, &cf.constant_pool).is_none() {
+            w.line(&format!("static {} {};", field_type_str(field), field.name));
+        }
+    }
+    let method = cf.methods.iter().find(|m| m.is_static_init()).unwrap();
+    let mut ir = method.ir().unwrap().clone();
+    for block in &mut ir.blocks {
+        for expr in block.expressions_mut() {
+            expr.visit_mut(&mut |e| {
+                if let crate::ir::Expr::Field {
+                    owner,
+                    name,
+                    object: None,
+                    ..
+                } = e
+                {
+                    if *owner == cf.this_class
+                        && cf.fields.iter().any(|f| {
+                            f.name == *name
+                                && field_constant_value_with_pool(f, &cf.constant_pool).is_none()
+                        })
+                    {
+                        *owner = "__StaticFields".into();
+                    }
+                }
+            });
+        }
+    }
+    w.line("static {");
+    let body = java_ir_body(&ir, cf, &[], lambdas)
+        .unwrap_or_else(|| "// Failed to decompile method graph".into());
+    for line in body.lines() {
+        w.line(line.trim_end());
+    }
+    w.line("}");
+    w.dedent();
+    w.line("}");
+}
 fn render_field(f: &Field, cf: &ClassFile, w: &mut IndentWriter) {
     write_annotations(&f.attributes, w);
     let mut mods: Vec<&str> = Vec::new();
@@ -650,6 +742,25 @@ fn render_field(f: &Field, cf: &ClassFile, w: &mut IndentWriter) {
     let separator = if mods_str.is_empty() { "" } else { " " };
 
     let const_val = field_constant_value_with_pool(f, &cf.constant_pool);
+    let const_val = const_val.or_else(|| {
+        if !cf.is_interface() || !f.is_static() {
+            return None;
+        }
+        if interface_holder(cf) {
+            return Some(format!("__StaticFields.{}", f.name));
+        }
+        if cf.methods.iter().any(|m| m.is_static_init()) {
+            return None;
+        }
+        Some(
+            match f.descriptor.as_str() {
+                "Z" => "false",
+                "B" | "S" | "C" | "I" | "J" | "F" | "D" => "0",
+                _ => "null",
+            }
+            .into(),
+        )
+    });
     if let Some(val) = const_val {
         w.line(&format!(
             "{}{}{} {} = {};",
@@ -702,10 +813,7 @@ fn field_constant_value_with_pool(f: &Field, pool: &ConstantPool) -> Option<Stri
                     // this entry.  Use the field descriptor to format correctly.
                     let s = match f.descriptor.as_str() {
                         "Z" => if *v != 0 { "true" } else { "false" }.to_string(),
-                        "C" => {
-                            let c = char::from_u32(*v as u32).unwrap_or('?');
-                            format!("'{}'", c.escape_default())
-                        }
+                        "C" => super::expr_writer::char_literal(*v as u16),
                         "B" | "S" => format!("{}", *v as i16),
                         _ => format!("{}", v),
                     };
@@ -763,7 +871,9 @@ fn render_method(
     w: &mut IndentWriter,
 ) {
     // Skip bridge/synthetic methods
-    if m.is_bridge() || (m.is_synthetic() && !m.name.starts_with('<')) {
+    let standalone_lambda =
+        m.ir().is_some() && m.name.starts_with("lambda$") && lambda_bootstrap.is_empty();
+    if m.is_bridge() || (m.is_synthetic() && !m.name.starts_with('<') && !standalone_lambda) {
         return;
     }
 
@@ -802,7 +912,7 @@ fn render_method(
     }
 
     // Skip lambda implementation methods (lambda$name$N)
-    if m.name.starts_with("lambda$") {
+    if m.name.starts_with("lambda$") && !standalone_lambda {
         return;
     }
 
@@ -812,7 +922,7 @@ fn render_method(
     let decl = build_method_declaration(m, cf);
 
     let code_opt = m.code();
-    if m.is_abstract() || m.is_native() || code_opt.is_none() {
+    if m.is_abstract() || m.is_native() || (code_opt.is_none() && m.ir().is_none()) {
         w.line(&format!("{};", decl));
         return;
     }
@@ -820,8 +930,12 @@ fn render_method(
     w.line(&format!("{} {{", decl));
     w.indent();
 
-    let code = code_opt.unwrap();
-    let body = decompile_method_body(m, code, cf, lambda_bootstrap);
+    let body = if let Some(ir) = m.ir() {
+        java_ir_body(ir, cf, &method_param_display_names(m), lambda_bootstrap)
+            .unwrap_or_else(|| "        // Failed to decompile method graph\n".into())
+    } else {
+        decompile_method_body(m, code_opt.unwrap(), cf, lambda_bootstrap)
+    };
     w.push_str(&body);
 
     w.dedent();
@@ -855,7 +969,10 @@ fn build_method_declaration(m: &Method, cf: &ClassFile) -> String {
         mods.push("synchronized");
     }
 
-    let simple_class = cf.this_class.rsplit('/').next().unwrap_or(&cf.this_class);
+    let simple_class = sanitize_java_identifier(
+        cf.this_class.rsplit('/').next().unwrap_or(&cf.this_class),
+        "Unnamed",
+    );
 
     // Handle generic signature
     let (type_params, params_str, ret_str, throws_str) = if let Some(sig_str) = method_signature(m)
@@ -1027,6 +1144,18 @@ fn extract_param_names_from_lvt(m: &Method, has_this: bool) -> Vec<Option<String
         Ok(descriptor) => descriptor,
         Err(_) => return Vec::new(),
     };
+    if let Some(ir) = m.ir() {
+        return ir
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                p.name
+                    .as_deref()
+                    .map(|name| sanitize_java_identifier(name, &format!("param{i}")))
+            })
+            .collect();
+    }
     let lvt = m.code().and_then(|code| {
         code.attributes.iter().find_map(|a| {
             if let Attribute::LocalVariableTable(entries) = a {
@@ -1057,63 +1186,6 @@ fn extract_param_names_from_lvt(m: &Method, has_this: bool) -> Vec<Option<String
 }
 
 fn sanitize_java_identifier(name: &str, fallback: &str) -> String {
-    const KEYWORDS: &[&str] = &[
-        "abstract",
-        "assert",
-        "boolean",
-        "break",
-        "byte",
-        "case",
-        "catch",
-        "char",
-        "class",
-        "const",
-        "continue",
-        "default",
-        "do",
-        "double",
-        "else",
-        "enum",
-        "extends",
-        "false",
-        "final",
-        "finally",
-        "float",
-        "for",
-        "goto",
-        "if",
-        "implements",
-        "import",
-        "instanceof",
-        "int",
-        "interface",
-        "long",
-        "native",
-        "new",
-        "null",
-        "package",
-        "private",
-        "protected",
-        "public",
-        "return",
-        "short",
-        "static",
-        "strictfp",
-        "super",
-        "switch",
-        "synchronized",
-        "this",
-        "throw",
-        "throws",
-        "transient",
-        "true",
-        "try",
-        "void",
-        "volatile",
-        "while",
-        "_",
-    ];
-
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return fallback.to_string();
@@ -1123,7 +1195,7 @@ fn sanitize_java_identifier(name: &str, fallback: &str) -> String {
     {
         return fallback.to_string();
     }
-    if KEYWORDS.contains(&name) {
+    if crate::types::java_type::is_java_keyword(name) {
         format!("{name}_")
     } else {
         name.to_string()
@@ -1197,6 +1269,15 @@ fn is_default_constructor(m: &Method, cf: &ClassFile) -> bool {
         return false;
     }
 
+    if let Some(ir) = m.ir() {
+        use crate::ir::{Exit, Expr, IrInstruction};
+        return ir.blocks.len() == 1
+            && matches!(ir.block(1).exit, Exit::Return(None))
+            && matches!(
+                ir.block(1).instructions.as_slice(),
+                [IrInstruction::Effect(Expr::Invoke { name, args, .. })] if name == "<init>" && args.is_empty()
+            );
+    }
     // Body must be trivial: aload_0, invokespecial Object.<init>, return
     if let Some(code) = m.code() {
         let ops: Vec<u8> = code.instructions.iter().map(|i| i.opcode).collect();
@@ -1235,22 +1316,94 @@ fn is_default_constructor(m: &Method, cf: &ClassFile) -> bool {
     true
 }
 
+fn java_ir_body(
+    ir: &crate::ir::MethodIr,
+    cf: &ClassFile,
+    params: &[String],
+    lambdas: &HashMap<u16, LambdaBootstrap>,
+) -> Option<String> {
+    use crate::ir::Expr;
+    let render = |e: &Expr| {
+        let mut value = e.clone();
+        value.visit_mut(&mut |node| match node {
+            Expr::LocalVar(v) => {
+                if let Some(i) = ir.parameters.iter().position(|p| p.slot == v.slot) {
+                    v.name = params.get(i).cloned();
+                }
+            }
+            Expr::InvokeDynamic {
+                bootstrap_index,
+                lambda_body,
+                ..
+            } if lambda_body.is_none() => *lambda_body = lambdas.get(bootstrap_index).cloned(),
+            _ => {}
+        });
+        if let Expr::Invoke {
+            owner, name, args, ..
+        } = &value
+        {
+            if name == "<init>" {
+                let callee = if owner == &cf.this_class {
+                    "this"
+                } else {
+                    "super"
+                };
+                return format!(
+                    "{callee}({})",
+                    args.iter()
+                        .map(super::render_expr)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+        super::render_expr(&value)
+    };
+    super::method_ir::render(
+        ir,
+        super::method_ir::Syntax {
+            kotlin: false,
+            expression: &render,
+            type_name: &ToString::to_string,
+        },
+        2,
+    )
+}
 fn decompile_method_body(
     m: &Method,
     code: &crate::classfile::attribute::CodeAttribute,
     cf: &ClassFile,
     lambda_bootstrap: &Arc<HashMap<u16, LambdaBootstrap>>,
 ) -> String {
+    let param_names = method_param_display_names(m);
     let cfg = cfg_builder::build(code);
-    let dom = DomTree::compute(&cfg);
-    let (arena, root) = recover(&cfg, &dom, code);
     let is_void_or_ctor = m.is_constructor() || m.descriptor.ends_with(")V");
     // Seed parameter types so boolean/byte/short/char params keep their real
     // type through the simulator (fixes `flag == 0` → `!flag`), and seed the
     // same names used in the signature so the body matches the declaration.
-    let param_names = method_param_display_names(m);
     let context = RenderContext::for_method(code, cf, m.is_static(), &m.descriptor, &param_names)
-        .with_shared_lambda_bootstrap(Arc::clone(lambda_bootstrap));
+        .with_shared_lambda_bootstrap(Arc::clone(lambda_bootstrap))
+        .with_cfg_entries(&cfg);
+    if let Some(ir) = crate::ir::MethodIr::lift_stack(&cfg, &context, m) {
+        // JVM joins carrying stack values have dedicated ternary and switch
+        // expression recovery. Keep those consumers and their receiver stack.
+        use crate::ir::{Exit, Expr};
+        let string_switch = ir.blocks.iter().any(|block| {
+            matches!(
+                &block.exit,
+                Exit::Switch { selector: Expr::Invoke { name, .. }, .. } if name == "hashCode"
+            )
+        });
+        if !context.has_stack_join(&cfg)
+            && !string_switch
+            && (ir.needs_outer_bindings() || ir.blocks.iter().all(|b| b.instructions.is_empty()))
+        {
+            if let Some(source) = java_ir_body(&ir, cf, &param_names, lambda_bootstrap) {
+                return source;
+            }
+        }
+    }
+    let (arena, root) = recover(&cfg, context.dominators(&cfg), code);
     render_method_body(&arena, root, &context, 2, is_void_or_ctor)
 }
 
@@ -1267,6 +1420,7 @@ fn decompile_lambda_body(
     let (arena, root) = recover(&cfg, &dom, code);
     // Always suppress trailing return; lambda bodies are expressions or blocks
     let context = RenderContext::for_method(code, cf, m.is_static(), &m.descriptor, &[])
-        .with_lambda_bootstrap(lambda_bootstrap);
+        .with_lambda_bootstrap(lambda_bootstrap)
+        .with_blocks(&cfg);
     render_method_body(&arena, root, &context, 0, true)
 }

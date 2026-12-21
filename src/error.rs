@@ -2,6 +2,24 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum DecompileError {
+    #[error("Invalid Android input: {0}")]
+    Android(String),
+
+    #[error("DEX: {0}")]
+    Dex(#[from] asc_dex::DexError),
+
+    #[error("Dalvik analysis: {0}")]
+    Dalvik(#[from] droidsaw_dex::DexError),
+
+    #[error("Smali: {0}")]
+    Smali(#[from] asc_smali::SmaliError),
+
+    #[error("Binary XML: {0}")]
+    BinaryXml(#[from] asc_axml::AxmlError),
+
+    #[error("Resource table: {0}")]
+    ResourceTable(#[from] asc_arsc::ArscError),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

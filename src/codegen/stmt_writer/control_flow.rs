@@ -47,7 +47,11 @@ pub(super) fn try_extract_guard_chain(
                     if is_stmt_empty(arena, s.then_branch, context) {
                         let val = extract_return_expr(arena, else_id, vec![], context)?;
                         // Negate: condition_from_block_insns with !negated gives the TAKEN path.
-                        let cond = condition_from_block_insns(&s.cond_insns, context, !s.negated);
+                        let cond = condition_from_block_insns(
+                            context.block_code(s.cond_block),
+                            context,
+                            !s.negated,
+                        );
                         conds.push(cond);
                         if conds.is_empty() {
                             return None;
@@ -56,7 +60,11 @@ pub(super) fn try_extract_guard_chain(
                     }
                     return None; // else with non-empty then → can't fold
                 }
-                let cond = condition_from_block_insns(&s.cond_insns, context, s.negated);
+                let cond = condition_from_block_insns(
+                    context.block_code(s.cond_block),
+                    context,
+                    s.negated,
+                );
                 conds.push(cond);
                 cur = s.then_branch;
             }
@@ -110,7 +118,11 @@ pub(super) fn try_extract_guard_chain_value(
 
         match arena.get(effective) {
             Stmt::If(s) if s.else_branch.is_none() => {
-                let cond = condition_from_block_insns(&s.cond_insns, context, s.negated);
+                let cond = condition_from_block_insns(
+                    context.block_code(s.cond_block),
+                    context,
+                    s.negated,
+                );
                 conds.push(cond);
                 cur = s.then_branch;
             }
@@ -153,7 +165,7 @@ pub(super) fn try_extract_compound_return(
 
     // Collect the chain: then-branch is either a direct return (innermost) or
     // another Stmt::If with the same else value.
-    let cond0 = condition_from_block_insns(&s.cond_insns, context, s.negated);
+    let cond0 = condition_from_block_insns(context.block_code(s.cond_block), context, s.negated);
     let mut conds = vec![cond0];
 
     let mut then_id = s.then_branch;
@@ -186,7 +198,11 @@ pub(super) fn try_extract_compound_return(
                 if render_expr(&inner_else_val) != render_expr(&else_val) {
                     return None;
                 }
-                let cond_i = condition_from_block_insns(&inner.cond_insns, context, inner.negated);
+                let cond_i = condition_from_block_insns(
+                    context.block_code(inner.cond_block),
+                    context,
+                    inner.negated,
+                );
                 conds.push(cond_i);
                 then_id = inner.then_branch;
             }
@@ -213,7 +229,7 @@ pub(super) fn extract_return_expr(
 ) -> Option<Expr> {
     match arena.get(id) {
         Stmt::Block(b) => {
-            let result = context.simulate(&b.instructions, initial_stack);
+            let result = context.simulate(context.statement_code(b), initial_stack);
             if result.stmts.len() == 1 {
                 if let Expr::Return(Some(val)) = &result.stmts[0] {
                     // Reject placeholder opaques: they mean the block relied on a
@@ -248,13 +264,14 @@ pub(super) fn is_stmt_empty(arena: &StmtArena, id: StmtId, context: &RenderConte
         Stmt::Exit => true,
         Stmt::Block(b) => {
             // A block with no instructions produces no visible output.
-            if b.instructions.is_empty() {
+            if context.statement_code(b).is_empty() {
                 return true;
             }
             // A block consisting solely of unconditional jumps (goto/goto_w)
             // produces no source output — the branch is structural, not textual.
             use crate::classfile::opcodes::opc;
-            if b.instructions
+            if context
+                .statement_code(b)
                 .iter()
                 .all(|i| matches!(i.opcode, opc::goto | opc::goto_w))
             {
@@ -262,7 +279,7 @@ pub(super) fn is_stmt_empty(arena: &StmtArena, id: StmtId, context: &RenderConte
             }
             // A block that only pushes values and has no side-effecting
             // statements also produces no visible output.
-            let result = context.simulate(&b.instructions, vec![]);
+            let result = context.simulate(context.statement_code(b), vec![]);
             result.stmts.is_empty()
         }
         Stmt::Seq(s) => s.children.iter().all(|&c| is_stmt_empty(arena, c, context)),
@@ -323,7 +340,7 @@ pub(super) fn render_if(
     context: &RenderContext<'_>,
     w: &mut IndentWriter,
 ) {
-    let cond_str = condition_from_block_insns(&s.cond_insns, context, s.negated);
+    let cond_str = condition_from_block_insns(context.block_code(s.cond_block), context, s.negated);
 
     // Normalise: `if (c) { } else { body }` → `if (!c) { body }`
     // Uses is_stmt_empty so structurally-non-Exit but semantically-empty blocks
@@ -336,7 +353,8 @@ pub(super) fn render_if(
             if else_also_empty {
                 return;
             } // both empty → emit nothing
-            let neg_cond = condition_from_block_insns(&s.cond_insns, context, !s.negated);
+            let neg_cond =
+                condition_from_block_insns(context.block_code(s.cond_block), context, !s.negated);
             w.line(&format!("if ({}) {{", neg_cond));
             w.indent();
             render_stmt(arena, else_id, context, w);
@@ -623,7 +641,11 @@ pub(super) fn render_loop(
 ) {
     match s.kind {
         LoopKind::While => {
-            let cond = condition_from_block_insns(&s.cond_insns, context, s.cond_negated);
+            let cond = condition_from_block_insns(
+                context.block_code(s.cond_block),
+                context,
+                s.cond_negated,
+            );
             w.line(&format!("while ({}) {{", cond));
             w.indent();
             render_stmt(arena, s.body, context, w);
@@ -635,7 +657,11 @@ pub(super) fn render_loop(
             w.indent();
             render_stmt(arena, s.body, context, w);
             w.dedent();
-            let cond = condition_from_block_insns(&s.cond_insns, context, s.cond_negated);
+            let cond = condition_from_block_insns(
+                context.block_code(s.cond_block),
+                context,
+                s.cond_negated,
+            );
             w.line(&format!("}} while ({});", cond));
         }
         LoopKind::Infinite | LoopKind::For => {
@@ -729,12 +755,15 @@ pub(super) fn render_switch(
 ) {
     let pool = context.pool;
     let cf = context.class;
-    let switch_pos = s
-        .switch_insns
+    let switch_pos = context
+        .block_code(s.switch_block)
         .iter()
         .rposition(|i| matches!(i.opcode, 0xaa | 0xab))
         .unwrap_or(0);
-    let result = context.simulate(&s.switch_insns[..switch_pos], initial_stack);
+    let result = context.simulate(
+        &context.block_code(s.switch_block)[..switch_pos],
+        initial_stack,
+    );
     if !result.stmts.is_empty() {
         emit_stmts(&result.stmts, context, w);
     }
@@ -831,22 +860,9 @@ pub(super) fn render_switch(
     w.line("}");
 }
 
-pub(super) fn stmt_terminates(arena: &StmtArena, id: StmtId) -> bool {
-    use crate::classfile::opcodes::opc;
-
+pub(crate) fn stmt_terminates(arena: &StmtArena, id: StmtId) -> bool {
     match arena.get(id) {
-        Stmt::Block(block) => block.instructions.last().is_some_and(|instruction| {
-            matches!(
-                instruction.opcode,
-                opc::ireturn
-                    | opc::lreturn
-                    | opc::freturn
-                    | opc::dreturn
-                    | opc::areturn
-                    | opc::r#return
-                    | opc::athrow
-            )
-        }),
+        Stmt::Block(block) => block.succs.as_slice() == [crate::cfg::EXIT_BLOCK],
         Stmt::Seq(sequence) => sequence
             .children
             .last()
@@ -900,8 +916,7 @@ pub(super) fn render_try_catch(
             .catch_type
             .as_deref()
             .unwrap_or("java/lang/Throwable");
-        let var =
-            catch_var_name(arena, clause.body, &context.lvt).unwrap_or_else(|| "e".to_string());
+        let var = catch_var_name(arena, clause.body, context).unwrap_or_else(|| "e".to_string());
         w.line(&format!("}} catch ({} {}) {{", simple_name(ty), var));
         w.indent();
         // On entry to a handler the JVM clears the operand stack and pushes the
@@ -924,14 +939,18 @@ pub(super) fn render_try_catch(
 
 /// Find the name the handler stores the exception into, from the LVT entry that
 /// matches the handler's leading `astore` slot.  Falls back to `None`.
-pub(super) fn catch_var_name(arena: &StmtArena, body: StmtId, lvt: &[LvtEntry]) -> Option<String> {
+pub(super) fn catch_var_name(
+    arena: &StmtArena,
+    body: StmtId,
+    context: &RenderContext<'_>,
+) -> Option<String> {
     use crate::classfile::opcodes::opc;
     // Walk to the first Block in the handler body.
     let mut id = body;
     loop {
         match arena.get(id) {
             Stmt::Block(b) => {
-                let first = b.instructions.first()?;
+                let first = context.statement_code(b).first()?;
                 if !matches!(
                     first.opcode,
                     opc::astore | opc::astore_0 | opc::astore_1 | opc::astore_2 | opc::astore_3
@@ -948,7 +967,11 @@ pub(super) fn catch_var_name(arena: &StmtArena, body: StmtId, lvt: &[LvtEntry]) 
                         _ => return None,
                     },
                 };
-                return lvt.iter().find(|e| e.slot == slot).map(|e| e.name.clone());
+                return context
+                    .lvt
+                    .iter()
+                    .find(|e| e.slot == slot)
+                    .map(|e| e.name.clone());
             }
             Stmt::Seq(s) => {
                 id = *s.children.first()?;

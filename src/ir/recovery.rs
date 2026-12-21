@@ -19,12 +19,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::cfg::dominators::{find_natural_loops, source_loop_body};
 use crate::cfg::{BlockId, Cfg, DomTree, NaturalLoop, PostDomTree, ENTRY_BLOCK, EXIT_BLOCK};
 use crate::classfile::attribute::CodeAttribute;
-use crate::classfile::instruction::InsnKind;
-use crate::classfile::opcodes::opc;
 use crate::ir::stmt::{
     BlockStmt, BreakIfStmt, CaseArm, CatchClause, IfStmt, LoopKind, LoopStmt, SeqStmt, Stmt,
     StmtArena, StmtId, SwitchStmt, TryCatchStmt,
 };
+use crate::ir::Terminator;
 
 // ── RecoveryCtx ───────────────────────────────────────────────────────────
 
@@ -33,10 +32,11 @@ pub struct RecoveryCtx<'a> {
     pub cfg: &'a Cfg,
     pub dom: &'a DomTree,
     pub post_dom: PostDomTree,
-    pub code: &'a CodeAttribute,
+    method: Option<&'a crate::ir::MethodIr>,
     pub arena: StmtArena,
     /// Blocks that have already been claimed by a higher-level construct.
     claimed: HashSet<BlockId>,
+    active_ranges: HashSet<BlockId>,
     /// Structured statement rooted at a block, used when short-circuit paths
     /// share a value-producing target that an inner region claimed first.
     block_stmts: HashMap<BlockId, StmtId>,
@@ -50,7 +50,7 @@ impl<'a> RecoveryCtx<'a> {
     fn new(
         cfg: &'a Cfg,
         dom: &'a DomTree,
-        code: &'a CodeAttribute,
+        method: Option<&'a crate::ir::MethodIr>,
         use_nearest_branch_convergence: bool,
     ) -> Self {
         let mut loops_vec = find_natural_loops(cfg, dom);
@@ -62,10 +62,11 @@ impl<'a> RecoveryCtx<'a> {
             let body = natural_loop.body.iter().copied().collect::<HashSet<_>>();
             for block_id in &natural_loop.body {
                 let block = cfg.block(*block_id);
-                let Some(last) = block.last_insn() else {
-                    continue;
-                };
-                if !is_conditional_branch(last.opcode) || block.succs.len() != 2 {
+                if !method.map_or_else(
+                    || block.ends_in_condition(),
+                    |ir| ir.block(*block_id).is_conditional(),
+                ) || block.succs.len() != 2
+                {
                     continue;
                 }
                 let taken_exits = !body.contains(&block.succs[0]);
@@ -99,10 +100,11 @@ impl<'a> RecoveryCtx<'a> {
         RecoveryCtx {
             cfg,
             dom,
-            code,
+            method,
             post_dom: PostDomTree::compute(cfg),
             arena: StmtArena::new(),
             claimed: HashSet::new(),
+            active_ranges: HashSet::new(),
             block_stmts: HashMap::new(),
             loops,
             loop_exit_guards,
@@ -110,6 +112,18 @@ impl<'a> RecoveryCtx<'a> {
         }
     }
 
+    fn terminator(&self, id: BlockId) -> Option<Terminator> {
+        match self.method {
+            Some(method) => Some(method.block(id).exit.terminator()),
+            None => self.cfg.terminator(id),
+        }
+    }
+    fn conditional(&self, id: BlockId) -> bool {
+        self.method.map_or_else(
+            || self.cfg.block(id).ends_in_condition(),
+            |ir| ir.block(id).is_conditional(),
+        )
+    }
     fn claim(&mut self, id: BlockId) {
         self.claimed.insert(id);
     }
@@ -124,8 +138,8 @@ impl<'a> RecoveryCtx<'a> {
 ///
 /// Returns a `(StmtArena, root_StmtId)` pair.  The root statement is
 /// always a `Stmt::Seq` that covers the entire method body.
-pub fn recover(cfg: &Cfg, dom: &DomTree, code: &CodeAttribute) -> (StmtArena, StmtId) {
-    recover_with_options(cfg, dom, code, false)
+pub fn recover(cfg: &Cfg, dom: &DomTree, _code: &CodeAttribute) -> (StmtArena, StmtId) {
+    recover_with_options(cfg, dom, None, false)
 }
 
 /// Recover a normalized coroutine CFG whose nested early returns may make the
@@ -133,18 +147,18 @@ pub fn recover(cfg: &Cfg, dom: &DomTree, code: &CodeAttribute) -> (StmtArena, St
 pub fn recover_with_branch_convergence(
     cfg: &Cfg,
     dom: &DomTree,
-    code: &CodeAttribute,
+    _code: &CodeAttribute,
 ) -> (StmtArena, StmtId) {
-    recover_with_options(cfg, dom, code, true)
+    recover_with_options(cfg, dom, None, true)
 }
 
-fn recover_with_options(
+pub(super) fn recover_with_options(
     cfg: &Cfg,
     dom: &DomTree,
-    code: &CodeAttribute,
+    method: Option<&crate::ir::MethodIr>,
     use_nearest_branch_convergence: bool,
 ) -> (StmtArena, StmtId) {
-    let mut ctx = RecoveryCtx::new(cfg, dom, code, use_nearest_branch_convergence);
+    let mut ctx = RecoveryCtx::new(cfg, dom, method, use_nearest_branch_convergence);
 
     // Get blocks in RPO — we process outer constructs first (by header block RPO order).
     let rpo = cfg.rpo();
@@ -199,10 +213,8 @@ fn recover_region(ctx: &mut RecoveryCtx, blocks: &[BlockId]) -> StmtId {
 
         // ── conditional branch (if/else)? ───────────────────────────
         if let Some(negated) = ctx.loop_exit_guards.get(&bid).copied() {
-            let block = ctx.cfg.block(bid);
             let stmt = ctx.arena.alloc(Stmt::BreakIf(BreakIfStmt {
                 cond_block: bid,
-                cond_insns: block.instructions.clone(),
                 negated,
             }));
             ctx.claim(bid);
@@ -229,7 +241,7 @@ fn recover_region(ctx: &mut RecoveryCtx, blocks: &[BlockId]) -> StmtId {
         let block = ctx.cfg.block(bid);
         let bs = BlockStmt {
             block_id: bid,
-            instructions: block.instructions.clone(),
+            prefix_only: false,
             succs: block.succs.clone(),
         };
         let s = ctx.arena.alloc(Stmt::Block(bs));
@@ -252,14 +264,13 @@ fn recover_region(ctx: &mut RecoveryCtx, blocks: &[BlockId]) -> StmtId {
 }
 
 fn should_defer_handler(ctx: &RecoveryCtx<'_>, block: BlockId, region: &[BlockId]) -> bool {
-    let block_offset = ctx.cfg.block(block).start_offset;
-    ctx.code.exception_table.iter().any(|handler| {
-        if handler.handler_pc as u32 != block_offset {
+    ctx.cfg.exception_ranges.iter().any(|handler| {
+        if handler.handler != block {
             return false;
         }
         region.iter().any(|candidate| {
             let candidate_block = ctx.cfg.block(*candidate);
-            candidate_block.start_offset == handler.start_pc as u32 && !ctx.is_claimed(*candidate)
+            candidate_block.start_offset == handler.start_pc && !ctx.is_claimed(*candidate)
         })
     })
 }
@@ -295,7 +306,7 @@ fn recover_branch_region(ctx: &mut RecoveryCtx, blocks: &[BlockId]) -> StmtId {
 fn try_recover_loop(
     ctx: &mut RecoveryCtx,
     header: BlockId,
-    _all_blocks: &[BlockId],
+    all_blocks: &[BlockId],
 ) -> Option<StmtId> {
     let lp = ctx.loops.get(&header)?.clone();
 
@@ -304,13 +315,40 @@ fn try_recover_loop(
         return None;
     }
 
+    // A dispatcher loop can have one back edge per case. A single natural
+    // loop records only one tail. Structure all arms up to the dispatch
+    // block so a break from the switch starts the next loop iteration.
+    if ctx.method.is_some() && matches!(ctx.terminator(header), Some(Terminator::Switch { .. })) {
+        let region = all_blocks
+            .iter()
+            .copied()
+            .filter(|&b| b != header && ctx.dom.dominates(header, b))
+            .collect::<Vec<_>>();
+        let scope = reachable_before(ctx, header, EXIT_BLOCK, all_blocks);
+        let arms = region
+            .into_iter()
+            .filter(|b| scope.contains(b))
+            .collect::<Vec<_>>();
+        for &id in &arms {
+            if ctx.cfg.block(id).succs.contains(&header) {
+                ctx.loop_exit_guards.remove(&id);
+            }
+        }
+        let body = recover_switch_at(ctx, header, &arms, Some(header))?;
+        return Some(ctx.arena.alloc(Stmt::Loop(LoopStmt {
+            kind: LoopKind::Infinite,
+            header_block: header,
+            tail_block: lp.tail,
+            body_blocks: std::iter::once(header).chain(arms).collect(),
+            body,
+            post_block: None,
+            cond_block: header,
+            cond_negated: false,
+        })));
+    }
     // Determine loop kind from the header block's last instruction.
     let header_block = ctx.cfg.block(header);
-    let last_opcode = header_block.last_insn().map(|i| i.opcode).unwrap_or(0);
-    let is_conditional_at_header = is_conditional_branch(last_opcode);
-
-    // Snapshot header instructions before any mutation
-    let header_insns = header_block.instructions.clone();
+    let is_conditional_at_header = ctx.conditional(header);
 
     // Find blocks *inside* the loop in RPO order (excluding header)
     let body_blocks: Vec<BlockId> = ctx
@@ -321,9 +359,7 @@ fn try_recover_loop(
         .collect();
 
     // Check tail block for do-while
-    let tail_insns = ctx.cfg.block(lp.tail).instructions.clone();
-    let tail_opcode = tail_insns.last().map(|i| i.opcode).unwrap_or(0);
-    let is_conditional_at_tail = is_conditional_branch(tail_opcode);
+    let is_conditional_at_tail = ctx.conditional(lp.tail);
 
     // A conditional branch at the header is only a `while` test if the *taken*
     // path (succs[0] = branch target) leaves the loop.  When the taken path is
@@ -343,13 +379,10 @@ fn try_recover_loop(
         LoopKind::Infinite
     };
 
-    // The instructions that contain the condition expression
-    let cond_insns = if kind == LoopKind::While {
-        header_insns.clone()
-    } else if kind == LoopKind::DoWhile {
-        tail_insns
+    let cond_block = if kind == LoopKind::DoWhile {
+        lp.tail
     } else {
-        Default::default()
+        header
     };
 
     // Claim the header block to prevent re-processing
@@ -369,15 +402,10 @@ fn try_recover_loop(
         // Single-block do-while: the header contains both the body instructions
         // and the trailing conditional branch (the back-edge test).  The body is
         // everything up to (but not including) the conditional branch.
-        let body_len = header_insns
-            .iter()
-            .take_while(|i| !is_conditional_branch(i.opcode))
-            .count();
-        let body_insns = header_insns.slice(0..body_len);
         let hb = ctx.cfg.block(header);
         ctx.arena.alloc(Stmt::Block(BlockStmt {
             block_id: header,
-            instructions: body_insns,
+            prefix_only: true,
             succs: hb.succs.clone(),
         }))
     } else {
@@ -387,7 +415,6 @@ fn try_recover_loop(
         } else if let Some(negated) = ctx.loop_exit_guards.get(&header).copied() {
             let guard = ctx.arena.alloc(Stmt::BreakIf(BreakIfStmt {
                 cond_block: header,
-                cond_insns: header_insns.clone(),
                 negated,
             }));
             if matches!(ctx.arena.get(rest), Stmt::Exit) {
@@ -402,17 +429,15 @@ fn try_recover_loop(
             // not merely a condition block. Preserve its straight-line prefix
             // before nested loops and latch guards. The trailing conditional
             // is represented by the nested construct or an explicit BreakIf.
-            let prefix_len = header_insns
-                .iter()
-                .take_while(|instruction| !is_conditional_branch(instruction.opcode))
-                .count();
-            let prefix = header_insns.slice(0..prefix_len);
-            if prefix.is_empty() {
+            if ctx.method.map_or_else(
+                || header_block.instructions.len() <= usize::from(is_conditional_at_header),
+                |m| m.block(header).instructions.is_empty(),
+            ) {
                 rest
             } else {
                 let prefix_stmt = ctx.arena.alloc(Stmt::Block(BlockStmt {
                     block_id: header,
-                    instructions: prefix,
+                    prefix_only: is_conditional_at_header,
                     succs: header_block.succs.clone(),
                 }));
                 if matches!(ctx.arena.get(rest), Stmt::Exit) {
@@ -439,7 +464,7 @@ fn try_recover_loop(
         body_blocks,
         body: body_stmt,
         post_block,
-        cond_insns,
+        cond_block,
         // Only a `while` header branch jumps out of the loop, so only there is
         // the printed condition the negation of the branch predicate.
         cond_negated,
@@ -480,22 +505,58 @@ fn find_loop_exit(ctx: &RecoveryCtx, lp: &NaturalLoop) -> Option<BlockId> {
 // ── If/else recovery ───────────────────────────────────────────────────────
 
 fn try_recover_if(ctx: &mut RecoveryCtx, head: BlockId, all_blocks: &[BlockId]) -> Option<StmtId> {
-    let head_block = ctx.cfg.block(head);
-    let last = head_block.last_insn()?;
-
-    if !is_conditional_branch(last.opcode) {
+    if !ctx.conditional(head) {
         return None;
     }
-
-    let succs = &head_block.succs;
-    if succs.len() != 2 {
+    let Terminator::Branch {
+        taken: branch_target,
+        fallthrough: fall_through,
+    } = ctx.terminator(head)?
+    else {
         return None;
+    };
+
+    // A synchronized early return releases the lock on just one edge.
+    // Keep the continuing arm at the enclosing level so its own monitor-exit
+    // closes the lock before any following work, including calls that throw.
+    if let Some(method) = ctx.method {
+        for (guard, continuation, negated) in [
+            (fall_through, branch_target, true),
+            (branch_target, fall_through, false),
+        ] {
+            if guard == continuation
+                || guard == head
+                || ctx.is_claimed(guard)
+                || !all_blocks.contains(&guard)
+            {
+                continue;
+            }
+            let block = method.block(guard);
+            if matches!(block.exit, crate::ir::Exit::Return(_))
+                && block.instructions.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        crate::ir::IrInstruction::Effect(crate::ir::Expr::Monitor {
+                            enter: false,
+                            ..
+                        })
+                    )
+                })
+            {
+                ctx.claim(head);
+                let then_branch = recover_region(ctx, &[guard]);
+                let stmt = ctx.arena.alloc(Stmt::If(IfStmt {
+                    cond_block: head,
+                    then_branch,
+                    else_branch: None,
+                    negated,
+                    post_block: Some(continuation),
+                }));
+                ctx.block_stmts.insert(head, stmt);
+                return Some(stmt);
+            }
+        }
     }
-
-    // In JVM, branch instruction: succs[0] = branch target, succs[1] = fall-through
-    // (populated by builder in that order for conditional jumps)
-    let (branch_target, fall_through) = (succs[0], succs[1]);
-
     let post = ctx
         .use_nearest_branch_convergence
         .then(|| nearest_branch_convergence(ctx, branch_target, fall_through, all_blocks))
@@ -509,9 +570,6 @@ fn try_recover_if(ctx: &mut RecoveryCtx, head: BlockId, all_blocks: &[BlockId]) 
     // Collect then-blocks: fall-through path up to (but not including) post
     let then_blocks: Vec<BlockId> = collect_path_blocks(ctx, fall_through, post, all_blocks);
     let else_blocks: Vec<BlockId> = collect_path_blocks(ctx, branch_target, post, all_blocks);
-
-    // Snapshot the condition block instructions before claiming anything.
-    let cond_insns = ctx.cfg.block(head).instructions.clone();
 
     // Claim the head first so recursive calls don't re-enter it.
     ctx.claim(head);
@@ -540,7 +598,6 @@ fn try_recover_if(ctx: &mut RecoveryCtx, head: BlockId, all_blocks: &[BlockId]) 
 
     let if_stmt = IfStmt {
         cond_block: head,
-        cond_insns,
         then_branch: then_stmt,
         else_branch: else_stmt,
         // `then_branch` is the fall-through path, which runs when the branch is
@@ -629,8 +686,21 @@ fn reachable_before(
         if !visited.insert(bid) {
             continue;
         }
-        for &s in &ctx.cfg.block(bid).succs {
-            stack.push(s);
+        let block = ctx.cfg.block(bid);
+        stack.extend(&block.succs);
+        // A protected range nested inside an arm needs its own handlers
+        // in that arm, even when no ordinary edge reaches the catch.
+        if ctx.method.is_some()
+            && !block.succ_exceptions.is_empty()
+            && !ctx.active_ranges.contains(&bid)
+        {
+            stack.extend(
+                ctx.cfg
+                    .exception_ranges
+                    .iter()
+                    .filter(|h| h.start_pc == block.start_offset)
+                    .map(|h| h.handler),
+            );
         }
     }
     visited
@@ -664,71 +734,43 @@ fn try_recover_switch(
     head: BlockId,
     all_blocks: &[BlockId],
 ) -> Option<StmtId> {
-    let head_block = ctx.cfg.block(head);
-    let last = head_block.last_insn()?;
-
-    let (keys, default_target) = match &last.kind {
-        InsnKind::TableSwitch {
-            low,
-            high: _,
-            offsets,
-            default_offset,
-        } => {
-            let base = last.offset as i64;
-            let default_target = (base + *default_offset as i64) as u32;
-            let keys_targets: Vec<(Option<i32>, BlockId)> = offsets
-                .iter()
-                .enumerate()
-                .map(|(i, &off)| {
-                    let val = *low + i as i32;
-                    let target = (base + off as i64) as u32;
-                    (Some(val), offset_to_block_id(ctx, target))
-                })
-                .filter_map(|(v, opt)| opt.map(|b| (v, b)))
-                .collect();
-            (keys_targets, offset_to_block_id(ctx, default_target))
-        }
-        InsnKind::LookupSwitch {
-            pairs,
-            default_offset,
-        } => {
-            let base = last.offset as i64;
-            let default_target = (base + *default_offset as i64) as u32;
-            let keys_targets: Vec<(Option<i32>, BlockId)> = pairs
-                .iter()
-                .map(|&(val, off)| {
-                    let target = (base + off as i64) as u32;
-                    (Some(val), offset_to_block_id(ctx, target))
-                })
-                .filter_map(|(v, opt)| opt.map(|b| (v, b)))
-                .collect();
-            (keys_targets, offset_to_block_id(ctx, default_target))
-        }
-        _ => return None,
-    };
-
     let post = ctx.post_dom.immediately_post_dominates(head);
+    recover_switch_at(ctx, head, all_blocks, post)
+}
 
+fn recover_switch_at(
+    ctx: &mut RecoveryCtx,
+    head: BlockId,
+    all_blocks: &[BlockId],
+    post: Option<BlockId>,
+) -> Option<StmtId> {
+    let Terminator::Switch {
+        cases: keys,
+        default,
+    } = ctx.terminator(head)?
+    else {
+        return None;
+    };
+    // An arm can jump back to its dispatch block. Claim it before descending.
+    ctx.claim(head);
     // Build case arms. Several case values may share one bytecode target, so
     // recover each target once and reuse its statement body for every label.
     let mut arms: Vec<CaseArm> = Vec::new();
     let mut recovered_targets: HashMap<BlockId, StmtId> = HashMap::new();
 
     // default arm
-    if let Some(def_blk) = default_target {
-        if def_blk != post.unwrap_or(EXIT_BLOCK) {
-            let body_blocks = collect_path_blocks(ctx, def_blk, post, all_blocks);
-            let body = recover_region(ctx, &body_blocks);
-            for &b in &body_blocks {
-                ctx.claim(b);
-            }
-            recovered_targets.insert(def_blk, body);
-            arms.push(CaseArm {
-                value: None,
-                body,
-                breaks: true,
-            });
+    if Some(default) != post {
+        let body_blocks = collect_path_blocks(ctx, default, post, all_blocks);
+        let body = recover_region(ctx, &body_blocks);
+        for &b in &body_blocks {
+            ctx.claim(b);
         }
+        recovered_targets.insert(default, body);
+        arms.push(CaseArm {
+            value: None,
+            body,
+            breaks: true,
+        });
     }
 
     // case arms
@@ -748,7 +790,7 @@ fn try_recover_switch(
             body
         };
         arms.push(CaseArm {
-            value: val,
+            value: Some(val),
             body,
             breaks: true,
         });
@@ -757,24 +799,14 @@ fn try_recover_switch(
     // Sort arms by value for deterministic output
     arms.sort_by_key(|a| a.value);
 
-    ctx.claim(head);
-
     let sw = SwitchStmt {
         switch_block: head,
-        switch_insns: head_block.instructions.clone(),
         arms,
         post_block: post,
     };
     let stmt = ctx.arena.alloc(Stmt::Switch(sw));
     ctx.block_stmts.insert(head, stmt);
     Some(stmt)
-}
-
-fn offset_to_block_id(ctx: &RecoveryCtx, offset: u32) -> Option<BlockId> {
-    ctx.cfg
-        .real_blocks()
-        .find(|b| b.start_offset == offset)
-        .map(|b| b.id)
 }
 
 // ── Try-catch recovery ─────────────────────────────────────────────────────
@@ -784,15 +816,18 @@ fn try_recover_try_catch(
     head: BlockId,
     all_blocks: &[BlockId],
 ) -> Option<StmtId> {
+    if ctx.active_ranges.contains(&head) {
+        return None;
+    }
     // Find ALL exception ranges whose start_pc matches this block.
     let head_block = ctx.cfg.block(head);
     let start_pc = head_block.start_offset;
 
     let ranges: Vec<_> = ctx
-        .code
-        .exception_table
+        .cfg
+        .exception_ranges
         .iter()
-        .filter(|r| r.start_pc as u32 == start_pc)
+        .filter(|r| r.start_pc == start_pc)
         .collect();
 
     if ranges.is_empty() {
@@ -800,10 +835,10 @@ fn try_recover_try_catch(
     }
 
     // Use the first range to establish the protected region extent.
-    let end_pc = ranges[0].end_pc as u32;
+    let end_pc = ranges[0].end_pc;
 
     // Collect all blocks in the protected range [start_pc, end_pc)
-    let try_blocks: Vec<BlockId> = all_blocks
+    let mut try_blocks: Vec<BlockId> = all_blocks
         .iter()
         .copied()
         .filter(|&bid| {
@@ -816,54 +851,58 @@ fn try_recover_try_catch(
         return None;
     }
 
-    let handler_ids: Vec<BlockId> = ranges
-        .iter()
-        .filter_map(|range| offset_to_block_id(ctx, range.handler_pc as u32))
-        .collect();
-    let handler_join = nearest_common_handler_post_dominator(ctx, &handler_ids);
-
-    // Claim head FIRST to stop infinite recursion: recover_region would see head,
-    // call try_recover_try_catch again, and loop.  With head already claimed,
-    // recover_region processes it as a plain Stmt::Block (the fallback path).
-    ctx.claim(head);
-
-    // Build the try body: head block (plain) + the inner try blocks.
-    let head_block = ctx.cfg.block(head);
-    let head_stmt = ctx.arena.alloc(Stmt::Block(BlockStmt {
-        block_id: head,
-        instructions: head_block.instructions.clone(),
-        succs: head_block.succs.clone(),
-    }));
-
-    let inner_try_blocks: Vec<BlockId> =
-        try_blocks.iter().copied().filter(|&b| b != head).collect();
-    let inner_body = recover_region(ctx, &inner_try_blocks);
-
-    let try_body = if matches!(ctx.arena.get(inner_body), Stmt::Exit) {
-        head_stmt
+    // The compiler can end protection immediately before an early unlock
+    // and return. Keep this guard in its branch if it has no other entry.
+    if let Some(method) = ctx.method {
+        let mut guards = Vec::new();
+        for &id in &try_blocks {
+            if !ctx.conditional(id) {
+                continue;
+            }
+            for &to in &ctx.cfg.block(id).succs {
+                if to == EXIT_BLOCK || (start_pc..end_pc).contains(&to) || ctx.is_claimed(to) {
+                    continue;
+                }
+                let next = method.block(to);
+                if !next.instructions.is_empty()
+                    && next.is_plain_return()
+                    && ctx.cfg.block(to).preds.len() == 1
+                    && ctx.cfg.block(to).pred_exceptions.is_empty()
+                    && all_blocks.contains(&to)
+                {
+                    guards.push(to);
+                }
+            }
+        }
+        try_blocks.extend(guards);
+    }
+    let handler_ids: Vec<BlockId> = ranges.iter().map(|range| range.handler).collect();
+    // A handler's immediate successor can still use the caught value or
+    // release a monitor. Stop only where the normal path joins it.
+    let handler_join = if ctx.method.is_some() && ranges.len() == 1 {
+        let mut exits = handler_ids.clone();
+        exits.extend(
+            try_blocks
+                .iter()
+                .flat_map(|id| ctx.cfg.block(*id).succs.iter().copied())
+                .filter(|id| !try_blocks.contains(id)),
+        );
+        nearest_common_handler_post_dominator(ctx, &exits)
     } else {
-        ctx.arena.alloc(Stmt::Seq(SeqStmt {
-            children: vec![head_stmt, inner_body],
-        }))
+        nearest_common_handler_post_dominator(ctx, &handler_ids)
     };
 
+    // A protected range can start with a branch or a switch. Guard only
+    // against revisiting this range, so its first terminator is structured too.
+    ctx.active_ranges.insert(head);
+    let try_body = recover_region(ctx, &try_blocks);
+    ctx.active_ranges.remove(&head);
     // Build one CatchClause per exception handler, in declaration order.
     let mut catches: Vec<CatchClause> = Vec::new();
     let mut finally_body: Option<StmtId> = None;
 
     for range in &ranges {
-        let handler_pc = range.handler_pc as u32;
-
-        // Find the handler start block
-        let handler_id = match ctx
-            .cfg
-            .real_blocks()
-            .find(|b| b.start_offset == handler_pc)
-            .map(|b| b.id)
-        {
-            Some(id) => id,
-            None => continue,
-        };
+        let handler_id = range.handler;
 
         // Skip if already claimed (shared handler between multiple ranges)
         if ctx.is_claimed(handler_id) {
@@ -876,6 +915,20 @@ fn try_recover_try_catch(
         // remains outside the final catch body.
         let handler_blocks = collect_path_blocks(ctx, handler_id, handler_join, all_blocks);
 
+        // The handler entry may already test or dispatch on a value.
+        if ctx.method.is_some()
+            && matches!(
+                ctx.terminator(handler_id),
+                Some(Terminator::Switch { .. } | Terminator::Branch { .. })
+            )
+        {
+            let body = recover_region(ctx, &handler_blocks);
+            catches.push(CatchClause {
+                catch_type: range.catch_type.clone(),
+                body,
+            });
+            continue;
+        }
         // Claim the header up front so recover_region on the remaining blocks
         // cannot re-enter this handler, then emit the header as a plain Block
         // and sequence the rest after it.
@@ -883,7 +936,7 @@ fn try_recover_try_catch(
         let hb = ctx.cfg.block(handler_id);
         let header_stmt = ctx.arena.alloc(Stmt::Block(BlockStmt {
             block_id: handler_id,
-            instructions: hb.instructions.clone(),
+            prefix_only: false,
             succs: hb.succs.clone(),
         }));
 
@@ -902,7 +955,7 @@ fn try_recover_try_catch(
             }))
         };
 
-        if range.catch_type.is_none() {
+        if range.catch_type.is_none() && ctx.method.is_none() {
             finally_body = Some(handler_body);
         } else {
             catches.push(CatchClause {
@@ -913,7 +966,7 @@ fn try_recover_try_catch(
     }
 
     if catches.is_empty() && finally_body.is_none() {
-        return None;
+        return Some(try_body);
     }
 
     let tc = TryCatchStmt {
@@ -940,28 +993,4 @@ fn nearest_common_handler_post_dominator(
         candidate = ctx.post_dom.immediately_post_dominates(block);
     }
     None
-}
-
-// ── Helpers ────────────────────────────────────────────────────────────────
-
-fn is_conditional_branch(opcode: u8) -> bool {
-    matches!(
-        opcode,
-        opc::ifeq
-            | opc::ifne
-            | opc::iflt
-            | opc::ifge
-            | opc::ifgt
-            | opc::ifle
-            | opc::if_icmpeq
-            | opc::if_icmpne
-            | opc::if_icmplt
-            | opc::if_icmpge
-            | opc::if_icmpgt
-            | opc::if_icmple
-            | opc::if_acmpeq
-            | opc::if_acmpne
-            | opc::ifnull
-            | opc::ifnonnull
-    )
 }

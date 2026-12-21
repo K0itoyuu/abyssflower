@@ -22,6 +22,16 @@ pub struct DecompileFileParams {
     pub path: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct AndroidClassParams {
+    /// Path to a DEX, CompactDEX or APK file.
+    pub path: String,
+    /// Dotted class name, binary name or descriptor.
+    pub class_name: String,
+    /// Return Smali disassembly instead of source.
+    pub smali: Option<bool>,
+}
+
 /// Parameters for decompiling a class entry from a JAR file.
 #[derive(Deserialize, JsonSchema)]
 pub struct DecompileJarEntryParams {
@@ -65,12 +75,32 @@ impl ServerHandler for AbyssflowerMcp {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("abyssflower", env!("CARGO_PKG_VERSION")))
-            .with_instructions("High-performance JVM bytecode decompiler with Kotlin support. Provide .class file paths or base64-encoded bytes to decompile.")
+            .with_instructions("JVM and Android bytecode decompiler. Provide .class bytes, files, JAR entries or named classes in DEX, CompactDEX and APK files.")
     }
 }
 
 #[tool_router(router = tool_router)]
 impl AbyssflowerMcp {
+    #[tool(
+        name = "decompile_android_class",
+        description = "Read one class in a DEX, CompactDEX or APK as Kotlin/Java source or Smali disassembly."
+    )]
+    pub async fn decompile_android_class(&self, params: Parameters<AndroidClassParams>) -> String {
+        let params = params.0;
+        run_blocking(move || {
+            let mut options = crate::DecompileOptions::default();
+            if params.smali.unwrap_or_default() {
+                options.language = crate::DecompileLanguage::Smali;
+            }
+            match Decompiler::new(options).decompile_android_class(&params.path, &params.class_name)
+            {
+                Ok(result) => result.source,
+                Err(err) => format!("Error decompiling Android class: {err}"),
+            }
+        })
+        .await
+    }
+
     /// Decompile a .class file from disk. Returns idiomatic Kotlin or Java source.
     #[tool(
         name = "decompile_file",

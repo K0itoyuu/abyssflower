@@ -40,6 +40,34 @@ pub(crate) struct KotlinGroupContext<'a> {
     initializer_values: HashMap<&'a str, OnceLock<HashMap<String, String>>>,
 }
 
+/// Expand straight-line temporaries used to index a synthetic enum array.
+/// Restrict the substitutions to the static field reads, constants and ordinal
+/// calls that make up compiler-generated mapping code.
+pub(super) fn resolve_enum_locals(expr: &mut Expr, stmts: &[Expr]) {
+    let mut locals = HashMap::new();
+    for stmt in stmts {
+        if let Expr::Assign { lhs, rhs } = stmt {
+            if let Expr::LocalVar(local) = lhs.as_ref() {
+                locals.remove(&local.slot);
+                if matches!(
+                    rhs.as_ref(),
+                    Expr::Const(_)
+                        | Expr::Field {
+                            dir: FieldDir::Get,
+                            object: None,
+                            ..
+                        }
+                ) || matches!(rhs.as_ref(),Expr::Invoke{name,..} if name=="ordinal")
+                {
+                    let mut value = rhs.as_ref().clone();
+                    substitute_initializer_locals(&mut value, &locals);
+                    locals.insert(local.slot, value);
+                }
+            }
+        }
+    }
+    substitute_initializer_locals(expr, &locals);
+}
 impl<'a> KotlinGroupContext<'a> {
     pub(crate) fn new(classes: &'a [ClassFile]) -> Self {
         Self {
@@ -98,12 +126,39 @@ impl<'a> KotlinGroupContext<'a> {
                     .filter(|method| method.is_constructor() || method.name == "<clinit>")
                     .filter_map(|method| {
                         let code = method.code()?;
+                        let mut names = self
+                            .metadata(&class.this_class)
+                            .and_then(|m| m.class.as_ref())
+                            .and_then(|cls| {
+                                cls.constructors.iter().find(|ctor| {
+                                    ctor.jvm_signature
+                                        .as_ref()
+                                        .and_then(|s| s.descriptor.as_deref())
+                                        == Some(&method.descriptor)
+                                })
+                            })
+                            .map(|ctor| {
+                                ctor.value_parameters
+                                    .iter()
+                                    .map(|p| kotlin_identifier(&p.name))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        if method.is_constructor()
+                            && method.descriptor.starts_with("(Ljava/lang/String;I")
+                            && self
+                                .metadata(&class.this_class)
+                                .and_then(|m| m.class.as_ref())
+                                .is_some_and(|cls| cls.flags.class_kind() == ClassKind::EnumClass)
+                        {
+                            names.splice(..0, [String::new(), String::new()]);
+                        }
                         let context = RenderContext::for_method(
                             code,
                             class,
                             method.is_static(),
                             &method.descriptor,
-                            &[],
+                            &names,
                         )
                         .with_shared_lambda_bootstrap(Arc::clone(&bootstraps));
                         Some((method, context.simulate(&code.instructions, vec![])))
@@ -157,7 +212,12 @@ impl<'a> KotlinGroupContext<'a> {
                     let mut local_mappings = HashMap::<u16, HashMap<i32, String>>::new();
                     let mut exported_arrays = Vec::new();
                     for block in cfg.real_blocks() {
-                        for statement in context.simulate(&block.instructions, vec![]).stmts {
+                        let statements = context.simulate(&block.instructions, vec![]).stmts;
+                        for (i, statement) in statements.iter().enumerate() {
+                            let mut statement = statement.clone();
+                            if matches!(statement, Expr::ArrayStore { .. }) {
+                                resolve_enum_locals(&mut statement, &statements[..i]);
+                            }
                             if let Expr::Field {
                                 dir: FieldDir::Put,
                                 owner,
@@ -383,74 +443,147 @@ fn render_entries(
     context: &KotlinGroupContext<'_>,
     available: &HashSet<&str>,
 ) -> Vec<KotlinSourceUnit> {
+    let fragments = entries
+        .par_iter()
+        .map(|entry| render_fragment(entry, context, |name| available.contains(name)))
+        .collect();
+    merge_fragments(fragments)
+}
+
+// Large multidex archives keep text for split declarations, never the owning
+// method graphs. Link by binary name only once every shard in a family is read.
+#[derive(Default)]
+pub(crate) struct KotlinFragments {
+    families: BTreeMap<String, Vec<RenderedEntry>>,
+    multifile: Vec<RenderedEntry>,
+}
+impl KotlinFragments {
+    pub(crate) fn push_shard<E>(
+        &mut self,
+        classes: &[ClassFile],
+        context: &KotlinGroupContext<'_>,
+        complete: impl Fn(&str) -> bool,
+        mut emit: impl FnMut(KotlinSourceUnit) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let entries: Vec<_> = classes
+            .par_iter()
+            .filter_map(|class| {
+                let metadata = context.metadata(&class.this_class)?;
+                if metadata.kind == MetadataKind::SyntheticClass {
+                    return None;
+                }
+                let entry = Entry { class, metadata };
+                let fragment =
+                    render_fragment(&entry, context, |name| context.metadata(name).is_some());
+                Some((class.this_class.split('$').next().unwrap(), fragment))
+            })
+            .collect();
+        for (family, part) in entries {
+            match part {
+                RenderedEntry::MultiFileFacade(..) | RenderedEntry::MultiFilePart(..) => {
+                    self.multifile.push(part)
+                }
+                RenderedEntry::Skip => {}
+                _ => self
+                    .families
+                    .entry(family.to_owned())
+                    .or_default()
+                    .push(part),
+            }
+        }
+        let finished = self
+            .families
+            .keys()
+            .filter(|family| complete(family))
+            .cloned()
+            .collect::<Vec<_>>();
+        for name in finished {
+            for unit in merge_fragments(self.families.remove(&name).unwrap()) {
+                emit(unit)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(self) -> Vec<KotlinSourceUnit> {
+        merge_fragments(self.multifile)
+    }
+}
+
+enum RenderedEntry {
+    Skip,
+    Unit(String, String),
+    Nested(String, String, Option<String>),
+    MultiFileFacade(String, String),
+    MultiFilePart(String, String),
+}
+
+fn render_fragment(
+    entry: &Entry<'_>,
+    context: &KotlinGroupContext<'_>,
+    available: impl Fn(&str) -> bool,
+) -> RenderedEntry {
+    match entry.metadata.kind {
+        MetadataKind::SyntheticClass => RenderedEntry::Skip,
+        MetadataKind::MultiFileFacade => RenderedEntry::MultiFileFacade(
+            entry.class.this_class.clone(),
+            package_prefix(entry.class, entry.metadata),
+        ),
+        MetadataKind::MultiFilePart => {
+            let facade = multi_file_facade_name(entry.class, entry.metadata);
+            let body = source_body(&render_kotlin_class_with_backing(
+                entry.class,
+                None,
+                context,
+            ));
+            RenderedEntry::MultiFilePart(facade, body)
+        }
+        MetadataKind::Class => {
+            let immediate_host = immediate_kotlin_host(entry.class);
+            let backing = immediate_host.as_ref().and_then(|host| context.get(host));
+            let source = render_kotlin_class_with_backing(entry.class, backing, context);
+            if let Some(host) = immediate_host {
+                if available(host.as_str()) {
+                    let enum_entry = entry
+                        .metadata
+                        .class
+                        .as_ref()
+                        .filter(|class| class.flags.class_kind() == ClassKind::EnumEntry)
+                        .map(|_| {
+                            entry
+                                .class
+                                .simple_name()
+                                .rsplit('$')
+                                .next()
+                                .unwrap_or(entry.class.simple_name())
+                                .to_string()
+                        });
+                    return RenderedEntry::Nested(host, source, enum_entry);
+                }
+                // Local/anonymous/inlined implementation classes can have
+                // several synthetic `$...` owners that are not emitted as
+                // metadata units. If a real outer source unit exists, the
+                // implementation class belongs to that unit and must not
+                // become a standalone Kotlin file.
+                let mut ancestor = host.as_str();
+                while let Some((parent, _)) = ancestor.rsplit_once('$') {
+                    if available(parent) {
+                        return RenderedEntry::Skip;
+                    }
+                    ancestor = parent;
+                }
+            }
+            RenderedEntry::Unit(entry.class.this_class.clone(), source)
+        }
+        MetadataKind::FileFacade => RenderedEntry::Unit(
+            entry.class.this_class.clone(),
+            render_kotlin_class_with_backing(entry.class, None, context),
+        ),
+    }
+}
+fn merge_fragments(rendered: Vec<RenderedEntry>) -> Vec<KotlinSourceUnit> {
     let mut units = BTreeMap::<String, String>::new();
     let mut nested = Vec::<(String, String, Option<String>)>::new();
     let mut multi_parts = BTreeMap::<String, Vec<String>>::new();
-
-    enum RenderedEntry {
-        Skip,
-        Unit(String, String),
-        Nested(String, String, Option<String>),
-        MultiFileFacade(String, String),
-        MultiFilePart(String, String),
-    }
-
-    let rendered: Vec<RenderedEntry> = entries
-        .par_iter()
-        .map(|entry| match entry.metadata.kind {
-            MetadataKind::SyntheticClass => RenderedEntry::Skip,
-            MetadataKind::MultiFileFacade => RenderedEntry::MultiFileFacade(
-                entry.class.this_class.clone(),
-                package_prefix(entry.class, entry.metadata),
-            ),
-            MetadataKind::MultiFilePart => {
-                let facade = multi_file_facade_name(entry.class, entry.metadata);
-                let body = source_body(&render_kotlin_class_with_backing(
-                    entry.class,
-                    None,
-                    context,
-                ));
-                RenderedEntry::MultiFilePart(facade, body)
-            }
-            MetadataKind::Class => {
-                let immediate_host = immediate_kotlin_host(entry.class);
-                let backing = immediate_host.as_ref().and_then(|host| context.get(host));
-                let source = render_kotlin_class_with_backing(entry.class, backing, context);
-                if let Some(host) = immediate_host {
-                    if available.contains(host.as_str()) {
-                        let enum_entry = entry
-                            .metadata
-                            .class
-                            .as_ref()
-                            .filter(|class| class.flags.class_kind() == ClassKind::EnumEntry)
-                            .map(|_| {
-                                entry
-                                    .class
-                                    .simple_name()
-                                    .rsplit('$')
-                                    .next()
-                                    .unwrap_or(entry.class.simple_name())
-                                    .to_string()
-                            });
-                        return RenderedEntry::Nested(host, source, enum_entry);
-                    }
-                    // Local/anonymous/inlined implementation classes can have
-                    // several synthetic `$...` owners that are not emitted as
-                    // metadata units. If a real outer source unit exists, the
-                    // implementation class belongs to that unit and must not
-                    // become a standalone Kotlin file.
-                    if nearest_available_host(&host, available).is_some() {
-                        return RenderedEntry::Skip;
-                    }
-                }
-                RenderedEntry::Unit(entry.class.this_class.clone(), source)
-            }
-            MetadataKind::FileFacade => RenderedEntry::Unit(
-                entry.class.this_class.clone(),
-                render_kotlin_class_with_backing(entry.class, None, context),
-            ),
-        })
-        .collect();
 
     for entry in rendered {
         match entry {
@@ -563,7 +696,7 @@ fn nearest_available_host<'a>(
     }
 }
 
-fn multi_file_facade_name(class: &ClassFile, metadata: &KotlinMetadata) -> String {
+pub(crate) fn multi_file_facade_name(class: &ClassFile, metadata: &KotlinMetadata) -> String {
     let facade = metadata.extra_string.as_deref().unwrap_or_else(|| {
         class
             .this_class
@@ -976,6 +1109,88 @@ fn render_supertypes(cls: &KClass, type_params: &[KTypeParameter], cf: &ClassFil
 
 // ── Class body rendering ──────────────────────────────────────────────────
 
+// JVM enum constructors have two leading parameters that are absent from
+// Kotlin source. Match them to the stored entry before dropping either one.
+fn enum_arguments(cf: &ClassFile, cls: &KClass) -> HashMap<String, String> {
+    use crate::ir::IrInstruction;
+    let mut entries = HashMap::new();
+    let Some(ctor) = cls
+        .constructors
+        .first()
+        .filter(|c| !c.value_parameters.is_empty())
+    else {
+        return entries;
+    };
+    let Some(ir) = cf
+        .methods
+        .iter()
+        .find(|m| m.name == "<clinit>")
+        .and_then(|m| m.ir())
+    else {
+        return entries;
+    };
+    for block in &ir.blocks {
+        let mut locals = HashMap::new();
+        for inst in &block.instructions {
+            let IrInstruction::Effect(Expr::Field {
+                dir: FieldDir::Put,
+                owner,
+                name,
+                object: None,
+                value: Some(value),
+                ..
+            }) = inst
+            else {
+                if let IrInstruction::Assign { target, value } = inst {
+                    locals.remove(&target.slot);
+                    if matches!(value, Expr::Const(_) | Expr::Null | Expr::New { .. }) {
+                        let mut value = value.clone();
+                        substitute_initializer_locals(&mut value, &locals);
+                        locals.insert(target.slot, value);
+                    }
+                }
+                continue;
+            };
+            if owner != &cf.this_class {
+                continue;
+            }
+            let mut init = value.as_ref().clone();
+            substitute_initializer_locals(&mut init, &locals);
+            let Expr::New {
+                class_name, args, ..
+            } = init
+            else {
+                continue;
+            };
+            let [Expr::Const(ConstExpr {
+                value: ConstValue::StringRef(label),
+                ..
+            }), ordinal, values @ ..] = args.as_slice()
+            else {
+                continue;
+            };
+            if class_name != cf.this_class
+                || label.as_ref() != name
+                || initializer_index(ordinal)
+                    .and_then(|i| cls.enum_entries.get(i))
+                    .is_none_or(|e| e.name != *name)
+                || values.len() != ctor.value_parameters.len()
+                || !values
+                    .iter()
+                    .all(|v| matches!(v, Expr::Const(_) | Expr::Null))
+            {
+                continue;
+            }
+            let params = values
+                .iter()
+                .zip(&ctor.value_parameters)
+                .map(|(v, p)| normalize_default_value(&kt_render_expr(v), p))
+                .collect::<Vec<_>>();
+            entries.insert(name.clone(), format!("({})", params.join(", ")));
+        }
+    }
+    entries
+}
 fn render_class_body(
     out: &mut String,
     cf: &ClassFile,
@@ -988,7 +1203,18 @@ fn render_class_body(
 
     // Enum entries
     if !cls.enum_entries.is_empty() {
-        let entries: Vec<&str> = cls.enum_entries.iter().map(|e| e.name.as_str()).collect();
+        let arguments = enum_arguments(cf, cls);
+        let entries: Vec<String> = cls
+            .enum_entries
+            .iter()
+            .map(|e| {
+                let mut name = kotlin_identifier(&e.name);
+                if let Some(args) = arguments.get(&e.name) {
+                    name.push_str(args);
+                }
+                name
+            })
+            .collect();
         out.push_str("    ");
         out.push_str(&entries.join(",\n    "));
         if cls.properties.is_empty() && cls.functions.is_empty() {
@@ -1102,7 +1328,12 @@ fn render_property(
 
     // Extension receiver
     if let Some(ref recv) = prop.receiver_type {
-        out.push_str(&render_kotlin_type(recv, type_params));
+        let receiver = render_kotlin_type(recv, type_params);
+        if receiver.contains(" -> ") {
+            out.push_str(&format!("({receiver})"));
+        } else {
+            out.push_str(&receiver);
+        }
         out.push('.');
     }
 
@@ -1236,13 +1467,32 @@ fn render_function(
 
     // Extension receiver
     if let Some(ref recv) = func.receiver_type {
-        out.push_str(&render_kotlin_type(recv, type_params));
+        let receiver = render_kotlin_type(recv, type_params);
+        if receiver.contains(" -> ") {
+            out.push_str(&format!("({receiver})"));
+        } else {
+            out.push_str(&receiver);
+        }
         out.push('.');
     }
 
     // Name
     out.push_str(&kotlin_identifier(&func.name));
 
+    // A damaged metadata string table can shift all parameter types. Use
+    // the matched method descriptor only for an unambiguous parameter layout.
+    let descriptor_types = func
+        .value_parameters
+        .iter()
+        .any(|p| p.type_.as_ref().and_then(|t| t.class_name.as_deref()) == Some(""))
+        .then(|| find_kotlin_function_member(cf, func, false))
+        .flatten()
+        .and_then(|m| MethodDescriptor::parse(&m.descriptor).ok())
+        .filter(|d| {
+            d.params.len() == func.value_parameters.len()
+                && func.receiver_type.is_none()
+                && !func.flags.is_suspend()
+        });
     // Parameters — extract defaults from $default method
     let defaults = extract_function_default_values(cf, func, context);
     out.push('(');
@@ -1269,6 +1519,11 @@ fn render_function(
 
             if let Some(ref vararg_ty) = p.vararg_element_type {
                 s.push_str(&render_kotlin_type(vararg_ty, type_params));
+            } else if let Some(ty) = descriptor_types.as_ref().and_then(|d| d.params.get(idx)) {
+                s.push_str(&kotlin_type_name_from_java(ty));
+                if !ty.is_primitive() && p.type_.as_ref().is_some_and(|t| t.nullable) {
+                    s.push('?');
+                }
             } else if let Some(ref ty) = p.type_ {
                 s.push_str(&render_kotlin_type(ty, type_params));
             } else {
@@ -1374,7 +1629,12 @@ fn render_top_level_property(
     }
 
     if let Some(ref recv) = prop.receiver_type {
-        out.push_str(&render_kotlin_type(recv, type_params));
+        let receiver = render_kotlin_type(recv, type_params);
+        if receiver.contains(" -> ") {
+            out.push_str(&format!("({receiver})"));
+        } else {
+            out.push_str(&receiver);
+        }
         out.push('.');
     }
 
@@ -1471,7 +1731,12 @@ fn render_top_level_function(
     }
 
     if let Some(ref recv) = func.receiver_type {
-        out.push_str(&render_kotlin_type(recv, type_params));
+        let receiver = render_kotlin_type(recv, type_params);
+        if receiver.contains(" -> ") {
+            out.push_str(&format!("({receiver})"));
+        } else {
+            out.push_str(&receiver);
+        }
         out.push('.');
     }
 
@@ -1541,7 +1806,7 @@ fn render_top_level_function(
 // ── Body decompilation helper ─────────────────────────────────────────────
 
 /// Find a method by name in the class file and decompile its body.
-/// Returns None if no matching method found or method has no Code attribute.
+/// Returns None if no matching method with a body was found.
 fn find_and_decompile(
     cf: &ClassFile,
     func: &KFunction,
@@ -1643,7 +1908,7 @@ fn find_kotlin_function_member<'a>(
         return cf.methods.iter().find(|method| {
             method.name == expected_name
                 && method.descriptor == descriptor
-                && (!require_code || method.code().is_some())
+                && (!require_code || method.has_body())
         });
     }
 
@@ -1652,7 +1917,7 @@ fn find_kotlin_function_member<'a>(
         + usize::from(func.flags.is_suspend());
     cf.methods
         .iter()
-        .filter(|method| method.name == expected_name && (!require_code || method.code().is_some()))
+        .filter(|method| method.name == expected_name && (!require_code || method.has_body()))
         .filter_map(|method| {
             let descriptor = MethodDescriptor::parse(&method.descriptor).ok()?;
             (descriptor.params.len() >= expected_count).then(|| {
@@ -1666,9 +1931,9 @@ fn find_kotlin_function_member<'a>(
         .max_by_key(|(score, parameter_count, _)| (*score, usize::MAX - *parameter_count))
         .map(|(_, _, method)| method)
         .or_else(|| {
-            cf.methods.iter().find(|method| {
-                method.name == expected_name && (!require_code || method.code().is_some())
-            })
+            cf.methods
+                .iter()
+                .find(|method| method.name == expected_name && (!require_code || method.has_body()))
         })
 }
 
@@ -2195,6 +2460,16 @@ fn get_field_initial_value(
             && prop_descriptor.is_none_or(|descriptor| field.descriptor == descriptor)
     });
     let Some(field) = field else {
+        // An optimizer can remove an inlined companion log tag. Require a
+        // matching string literal used as a logging argument in the host.
+        if prop.flags.is_const()
+            && prop.name == "TAG"
+            && prop_descriptor == Some("Ljava/lang/String;")
+        {
+            if let Some(value) = inlined_log_tag(backing.unwrap_or(cf)) {
+                return Some(value);
+            }
+        }
         let computed = prop
             .flags
             .is_delegated()
@@ -2248,6 +2523,54 @@ fn get_field_initial_value(
     None
 }
 
+fn inlined_log_tag(host: &ClassFile) -> Option<String> {
+    let simple = host.this_class.rsplit('/').next()?;
+    for ir in host.methods.iter().filter_map(|method| method.ir()) {
+        let mut strings = HashMap::new();
+        for block in &ir.blocks {
+            for inst in &block.instructions {
+                use crate::ir::IrInstruction;
+                let expr = match inst {
+                    IrInstruction::Assign { target, value } => {
+                        strings.remove(&target.slot);
+                        if let Expr::Const(ConstExpr {
+                            value: ConstValue::StringRef(s),
+                            ..
+                        }) = value
+                        {
+                            strings.insert(target.slot, s);
+                        }
+                        value
+                    }
+                    IrInstruction::Effect(e) => e,
+                    IrInstruction::Catch(_) | IrInstruction::UninitializedAllocation(_) => continue,
+                };
+                if let Expr::Invoke { owner, args, .. } = expr {
+                    if !owner.ends_with("Log") {
+                        continue;
+                    }
+                    let tag = match args.first() {
+                        Some(Expr::Const(ConstExpr {
+                            value: ConstValue::StringRef(s),
+                            ..
+                        })) => s,
+                        Some(Expr::LocalVar(local)) => {
+                            let Some(s) = strings.get(&local.slot) else {
+                                continue;
+                            };
+                            *s
+                        }
+                        _ => continue,
+                    };
+                    if tag.as_ref() == simple {
+                        return Some(crate::codegen::expr_writer::quoted_string(tag, true));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 fn recover_computed_delegate(
     cf: &ClassFile,
     prop_name: &str,
@@ -2344,14 +2667,14 @@ fn render_constant_value(
     use crate::classfile::constant_pool::CpEntry;
     match entry {
         CpEntry::Integer(value) if descriptor == "Z" => Some((value != &0).to_string()),
-        CpEntry::Integer(value) if descriptor == "C" => {
-            char::from_u32(*value as u32).map(|value| format!("'{}'", value.escape_default()))
-        }
+        CpEntry::Integer(value) if descriptor == "C" => Some(
+            crate::kotlin::body_writer::render_kotlin_char_literal(*value),
+        ),
         CpEntry::Integer(value) => Some(value.to_string()),
         CpEntry::Long(value) => Some(format!("{}L", value)),
         CpEntry::Float(value) => Some(format!("{}f", value)),
         CpEntry::Double(value) => Some(value.to_string()),
-        CpEntry::String(value) => Some(format!("\"{}\"", value.escape_default())),
+        CpEntry::String(value) => Some(crate::codegen::expr_writer::quoted_string(value, true)),
         _ => None,
     }
 }
@@ -2371,7 +2694,7 @@ fn recover_field_values(
             Expr::Assign { lhs, rhs } => {
                 if let Expr::LocalVar(local) = lhs.as_ref() {
                     let mut value = rhs.as_ref().clone();
-                    substitute_initializer_locals(&mut value, &locals, &mut HashSet::new());
+                    substitute_initializer_locals(&mut value, &locals);
                     locals.insert(local.slot, value);
                 }
             }
@@ -2384,7 +2707,7 @@ fn recover_field_values(
                     continue;
                 };
                 let mut value = value.as_ref().clone();
-                substitute_initializer_locals(&mut value, &locals, &mut HashSet::new());
+                substitute_initializer_locals(&mut value, &locals);
                 let Some(target) = locals.get_mut(&local.slot) else {
                     continue;
                 };
@@ -2410,8 +2733,40 @@ fn recover_field_values(
                 value: Some(value),
                 ..
             } if target_owner == owner => {
+                // A later use of a stored reference should read the property,
+                // not evaluate its constructor or factory call a second time.
+                let stored = if let Expr::LocalVar(local) = value.as_ref() {
+                    Some(local.slot)
+                } else {
+                    None
+                };
                 let mut value = value.as_ref().clone();
-                substitute_initializer_locals(&mut value, &locals, &mut HashSet::new());
+                substitute_initializer_locals(&mut value, &locals);
+                if let Some(slot) = stored.filter(|s| locals.contains_key(s)) {
+                    if matches!(
+                        &value,
+                        Expr::Invoke { .. } | Expr::New { .. } | Expr::NewArray { .. }
+                    ) {
+                        if let Some(prop) = context
+                            .metadata(owner)
+                            .and_then(|m| m.class.as_ref())
+                            .and_then(|cls| {
+                                cls.properties.iter().find(|p| {
+                                    !p.flags.is_var()
+                                        && !p.flags.is_delegated()
+                                        && p.jvm_signature
+                                            .as_ref()
+                                            .and_then(|s| s.field.as_ref())
+                                            .and_then(|f| f.name.as_deref())
+                                            .unwrap_or(&p.name)
+                                            == name
+                                })
+                            })
+                        {
+                            locals.insert(slot, Expr::Name(kotlin_identifier(&prop.name)));
+                        }
+                    }
+                }
                 recovered.insert(name.clone(), value);
             }
             _ => {}
@@ -3018,121 +3373,26 @@ fn decompile_computed_on_delegate(
     ))
 }
 
-fn substitute_initializer_locals(
-    expr: &mut Expr,
-    locals: &HashMap<u16, Expr>,
-    visiting: &mut HashSet<u16>,
-) {
-    if let Expr::LocalVar(local) = expr {
-        let slot = local.slot;
-        if visiting.insert(slot) {
-            if let Some(value) = locals.get(&slot) {
-                *expr = value.clone();
-                substitute_initializer_locals(expr, locals, visiting);
-            }
-            visiting.remove(&slot);
+// Values in this map have already been expanded at their definition. A
+// second walk through the copied tree would apply later writes retroactively
+// and exponentially replicate branches that read a shared temporary.
+fn substitute_initializer_locals(expr: &mut Expr, locals: &HashMap<u16, Expr>) {
+    let mut remaining = 1024usize;
+    expr.visit_mut(&mut |node| {
+        let Expr::LocalVar(local) = node else {
+            return;
+        };
+        let Some(value) = locals.get(&local.slot) else {
+            return;
+        };
+        let mut cost = 0;
+        value.visit(&mut |_| cost += 1);
+        if let Some(left) = remaining.checked_sub(cost) {
+            remaining = left;
+            *node = value.clone();
         }
-        return;
-    }
-
-    match expr {
-        Expr::BinOp(_, left, right)
-        | Expr::Coalesce {
-            value: left,
-            fallback: right,
-        } => {
-            substitute_initializer_locals(left, locals, visiting);
-            substitute_initializer_locals(right, locals, visiting);
-        }
-        Expr::UnOp(_, value)
-        | Expr::Cast(_, _, value)
-        | Expr::InstanceOf(value, _)
-        | Expr::ArrayLength(value)
-        | Expr::Throw(value) => substitute_initializer_locals(value, locals, visiting),
-        Expr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            if let crate::ir::TernaryCondition::Expression(cond) = cond {
-                substitute_initializer_locals(cond, locals, visiting);
-            }
-            substitute_initializer_locals(then_expr, locals, visiting);
-            substitute_initializer_locals(else_expr, locals, visiting);
-        }
-        Expr::SwitchExpression { selector, arms } => {
-            substitute_initializer_locals(selector, locals, visiting);
-            for (_, value) in arms {
-                substitute_initializer_locals(value, locals, visiting);
-            }
-        }
-        Expr::Field { object, value, .. } => {
-            if let Some(object) = object {
-                substitute_initializer_locals(object, locals, visiting);
-            }
-            if let Some(value) = value {
-                substitute_initializer_locals(value, locals, visiting);
-            }
-        }
-        Expr::Invoke { object, args, .. } => {
-            if let Some(object) = object {
-                substitute_initializer_locals(object, locals, visiting);
-            }
-            for arg in args {
-                substitute_initializer_locals(arg, locals, visiting);
-            }
-        }
-        Expr::InvokeDynamic { args, .. } | Expr::New { args, .. } => {
-            for arg in args {
-                substitute_initializer_locals(arg, locals, visiting);
-            }
-        }
-        Expr::ArrayLoad { array, index, .. } => {
-            substitute_initializer_locals(array, locals, visiting);
-            substitute_initializer_locals(index, locals, visiting);
-        }
-        Expr::ArrayStore {
-            array,
-            index,
-            value,
-        } => {
-            substitute_initializer_locals(array, locals, visiting);
-            substitute_initializer_locals(index, locals, visiting);
-            substitute_initializer_locals(value, locals, visiting);
-        }
-        Expr::NewArray {
-            dimensions,
-            initializer,
-            ..
-        } => {
-            for dimension in dimensions {
-                substitute_initializer_locals(dimension, locals, visiting);
-            }
-            if let Some(values) = initializer {
-                for value in values {
-                    substitute_initializer_locals(value, locals, visiting);
-                }
-            }
-        }
-        Expr::Assign { lhs, rhs } => {
-            substitute_initializer_locals(lhs, locals, visiting);
-            substitute_initializer_locals(rhs, locals, visiting);
-        }
-        Expr::Monitor { object, .. } => {
-            substitute_initializer_locals(object, locals, visiting);
-        }
-        Expr::Return(Some(value)) => substitute_initializer_locals(value, locals, visiting),
-        Expr::Const(_)
-        | Expr::LocalVar(_)
-        | Expr::Null
-        | Expr::This(_)
-        | Expr::Name(_)
-        | Expr::IInc { .. }
-        | Expr::Return(None)
-        | Expr::Opaque { .. } => {}
-    }
+    });
 }
-
 fn initializer_expr_is_safe(expr: &Expr, allowed_locals: &HashSet<u16>) -> bool {
     match expr {
         Expr::Opaque { .. }
@@ -3226,7 +3486,12 @@ fn initializer_expr_is_safe(expr: &Expr, allowed_locals: &HashSet<u16>) -> bool 
         Expr::New {
             class_name, args, ..
         } => {
-            source_named_class(class_name)
+            (source_named_class(class_name)
+                || (class_name.contains('$')
+                    && class_name.rsplit('/').next().is_some_and(|n| {
+                        n.chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '$' | '_'))
+                    })))
                 && args
                     .iter()
                     .all(|value| initializer_expr_is_safe(value, allowed_locals))

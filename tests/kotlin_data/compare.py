@@ -111,8 +111,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New directory for outputs and report")
     parser.add_argument("--baseline", type=Path, help="Earlier report.json to compare counts")
     parser.add_argument("--fixtures", nargs="+", help="Compare only these manifest fixture names")
+    parser.add_argument("--compiler-classpath", help="Use an installed Kotlin compiler and its dependencies")
+    parser.add_argument("--stdlib", type=Path, help="Kotlin standard library for --compiler-classpath")
+    parser.add_argument("--d8", type=Path, help="Convert each input to DEX with this R8 jar before decompilation")
     parser.add_argument("--variants", action="store_true", help="Also exercise loop inputs and evaluation counts")
     args = parser.parse_args()
+    if bool(args.compiler_classpath) != bool(args.stdlib):
+        parser.error("--compiler-classpath and --stdlib must be used together")
     output = args.output.resolve()
     output.mkdir(parents=True)
     binary = output / args.binary.name
@@ -125,11 +130,17 @@ def main():
     compiler_command = ["java", "-cp", str(compiler / "lib" / "kotlin-compiler.jar"),
                         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-kotlin-home", str(compiler),
                         "-Xjdk-release=8", "-no-reflect"]
+    stdlib = compiler / "lib" / "kotlin-stdlib.jar"
+    if args.compiler_classpath:
+        stdlib = args.stdlib.resolve()
+        compiler_command = ["java", "-cp", args.compiler_classpath,
+                            "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect",
+                            "-classpath", str(stdlib), "-Xjdk-release=8"]
     tools = output / "tools"
     tools.mkdir()
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-d", str(tools),
                     str(DATA / "tools" / "BoxRunner.java")], check=True)
-    runner = ["java", "-cp", os.pathsep.join([str(tools), str(compiler / "lib" / "kotlin-stdlib.jar")]),
+    runner = ["java", "-cp", os.pathsep.join([str(tools), str(stdlib)]),
               "BoxRunner"]
 
     def box_result(classes, log, entry_point="box"):
@@ -143,7 +154,18 @@ def main():
     def compare_fixture(name, source, original, case, reference_source, probe=None):
         case.mkdir(parents=True, exist_ok=True)
         decompiled = case / "decompiled"
-        result = run([str(binary), "--auto", "--output", str(decompiled), str(original)],
+        bytecode = original
+        if args.d8:
+            dex_dir = case / "dex"
+            dex_dir.mkdir()
+            conversion = run(["java", "-cp", str(args.d8.resolve()), "com.android.tools.r8.D8",
+                              "--min-api", "28", "--output", str(dex_dir)]
+                             + [str(path) for path in sorted(original.rglob("*.class"))], case / "d8.log")
+            if conversion.returncode:
+                raise RuntimeError(f"D8 conversion failed for {name} in {case}")
+            bytecode = dex_dir / "classes.dex"
+        mode = "--kotlin" if args.d8 else "--auto"
+        result = run([str(binary), mode, "--output", str(decompiled), str(bytecode)],
                      case / "decompile.log")
         record = {"fixture": name, "source": source, "decompiled": result.returncode == 0}
         generated = sorted(decompiled.rglob("*.kt"))
@@ -229,6 +251,12 @@ def main():
     report = {"revision": manifest["revision"], "compiler_version": manifest["compiler_version"],
               "decompiler_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "summary": summary, "cases": cases,
               "variants": variants}
+    if args.compiler_classpath:
+        version = run(compiler_command + ["-version"], output / "compiler.log")
+        report["recompiler"] = next((line for line in (version.stdout + version.stderr).splitlines()
+                                     if "kotlinc-jvm" in line), "unknown")
+    if args.d8:
+        report["d8_sha256"] = hashlib.sha256(args.d8.read_bytes()).hexdigest()
     if args.baseline:
         baseline = json.loads(args.baseline.read_text())
         report["baseline"] = baseline["summary"]

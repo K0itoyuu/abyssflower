@@ -88,6 +88,16 @@ impl BasicBlock {
         }
     }
 
+    pub fn ends_in_condition(&self) -> bool {
+        use crate::classfile::opcodes::opc;
+        self.last_insn().is_some_and(|i| {
+            matches!(
+                i.opcode,
+                opc::ifeq..=opc::if_acmpne | opc::ifnull | opc::ifnonnull
+            )
+        })
+    }
+
     /// Last instruction, if any.
     pub fn last_insn(&self) -> Option<&Instruction> {
         self.instructions.last()

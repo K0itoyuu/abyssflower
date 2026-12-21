@@ -3,6 +3,8 @@ pub mod cfg;
 pub mod classfile;
 pub mod codegen;
 pub mod decompiler;
+pub mod dex;
+pub use dex::{DexFile, DexFormat, DexRepository};
 /// abyssflower — high-performance Java/Kotlin bytecode decompiler.
 pub mod error;
 pub mod ffi;

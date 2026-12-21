@@ -8,16 +8,21 @@ pub(super) fn render_if(
     context: &RenderContext<'_>,
     w: &mut IndentWriter,
 ) {
-    let cond_str = extract_branch_condition(s.cond_block, &s.cond_insns, context, s.negated);
+    let cond_str = extract_branch_condition(
+        s.cond_block,
+        context.block_code(s.cond_block),
+        context,
+        s.negated,
+    );
     if let Some(value_loop) = context
         .value_producing_loops
         .iter()
         .find(|value_loop| value_loop.predicate_block == s.cond_block)
     {
-        emit_branch_prefix(s.cond_block, &s.cond_insns, context, w);
+        emit_branch_prefix(s.cond_block, context.block_code(s.cond_block), context, w);
         let success_condition = extract_branch_condition(
             s.cond_block,
-            &s.cond_insns,
+            context.block_code(s.cond_block),
             context,
             value_loop.predicate_negated,
         );
@@ -44,7 +49,8 @@ pub(super) fn render_if(
         }
         // A suspend call is compiled as `result == COROUTINE_SUSPENDED`
         // followed by an early return. Source-level control simply continues.
-        if condition_contains_suspend_call(s.cond_block, &s.cond_insns, context) {
+        if condition_contains_suspend_call(s.cond_block, context.block_code(s.cond_block), context)
+        {
             if let Some(else_id) = s.else_branch {
                 render_stmt_in_local_scope(arena, else_id, context, w);
             }
@@ -52,7 +58,7 @@ pub(super) fn render_if(
         }
     }
 
-    emit_branch_prefix(s.cond_block, &s.cond_insns, context, w);
+    emit_branch_prefix(s.cond_block, context.block_code(s.cond_block), context, w);
 
     // Detect safe call / Elvis patterns:
     // if (x != null) { ... } else { null } → x?.method()
@@ -98,8 +104,12 @@ pub(super) fn render_if(
         // Normalise: `if (c) { } else { body }` → `if (!c) { body }`
         let then_is_empty = matches!(arena.get(s.then_branch), Stmt::Exit);
         if then_is_empty {
-            let neg_cond =
-                extract_branch_condition(s.cond_block, &s.cond_insns, context, !s.negated);
+            let neg_cond = extract_branch_condition(
+                s.cond_block,
+                context.block_code(s.cond_block),
+                context,
+                !s.negated,
+            );
             w.line(&format!("if ({}) {{", neg_cond));
             w.indent();
             render_stmt_in_local_scope(arena, else_id, context, w);
@@ -350,9 +360,13 @@ pub(super) fn render_loop(
     emit_loop_entry_local_initializers(&s, context, w);
     if let Some(value_loop) = value_loop {
         if s.kind == LoopKind::While {
-            emit_branch_prefix(s.header_block, &s.cond_insns, context, w);
-            let condition =
-                extract_branch_condition(s.header_block, &s.cond_insns, context, s.cond_negated);
+            emit_branch_prefix(s.header_block, context.block_code(s.cond_block), context, w);
+            let condition = extract_branch_condition(
+                s.header_block,
+                context.block_code(s.cond_block),
+                context,
+                s.cond_negated,
+            );
             w.line(&format!("while ({condition}) {{"));
             w.indent();
             render_stmt_in_local_scope(arena, s.body, context, w);
@@ -367,9 +381,13 @@ pub(super) fn render_loop(
     }
     match s.kind {
         LoopKind::While => {
-            emit_branch_prefix(s.header_block, &s.cond_insns, context, w);
-            let cond =
-                extract_branch_condition(s.header_block, &s.cond_insns, context, s.cond_negated);
+            emit_branch_prefix(s.header_block, context.block_code(s.cond_block), context, w);
+            let cond = extract_branch_condition(
+                s.header_block,
+                context.block_code(s.cond_block),
+                context,
+                s.cond_negated,
+            );
 
             // Detect for-in pattern: while (iter.hasNext() ...)
             if let Some(iterator) = iterator_receiver(&s, context) {
@@ -411,12 +429,32 @@ pub(super) fn render_loop(
 
                 // Kotlin can iterate an Iterator directly. Reuse the existing
                 // iterator so neither the collection nor iterator() runs twice.
+                // D8 may fold the Number cast and unboxing call into the
+                // iterator.next() expression. A raw for-loop binding alone
+                // would lose that conversion for nullable or erased elements.
+                let conversion = body_lines.first().and_then(|line| {
+                    let (_, rhs) = line.split_once('=')?;
+                    let (before, after) = rhs.trim().split_once(".next()")?;
+                    let receiver = kt_render_expr(&iterator);
+                    let prefix = before.strip_suffix(&receiver)?;
+                    (prefix == "(" && after.starts_with(" as Number).to")).then_some(after)
+                });
+                let mut binding = element_var.clone();
+                if conversion.is_some() {
+                    binding = "rawElement".to_owned();
+                    while body_text.contains(&binding) {
+                        binding.push('_');
+                    }
+                }
                 w.line(&format!(
                     "for ({} in {}) {{",
-                    element_var,
+                    binding,
                     kt_render_expr(&iterator)
                 ));
                 w.indent();
+                if let Some(suffix) = conversion {
+                    w.line(&format!("val {element_var} = ({binding}{suffix}"));
+                }
                 for line in remaining_lines {
                     let trimmed = line.trim_end();
                     if !trimmed.is_empty() {
@@ -453,10 +491,14 @@ pub(super) fn render_loop(
             w.line("do {");
             w.indent();
             render_stmt_in_local_scope(arena, s.body, context, w);
-            emit_branch_prefix(s.tail_block, &s.cond_insns, context, w);
+            emit_branch_prefix(s.tail_block, context.block_code(s.cond_block), context, w);
             w.dedent();
-            let cond =
-                extract_branch_condition(s.tail_block, &s.cond_insns, context, s.cond_negated);
+            let cond = extract_branch_condition(
+                s.tail_block,
+                context.block_code(s.cond_block),
+                context,
+                s.cond_negated,
+            );
             w.line(&format!("}} while ({})", cond));
         }
         LoopKind::Infinite | LoopKind::For => {
@@ -640,7 +682,7 @@ fn emit_loop_entry_local_initializers(
             }
         }
     }
-    for instruction in &loop_stmt.cond_insns {
+    for instruction in context.block_code(loop_stmt.cond_block) {
         if let Some(slot) = local_load_slot(instruction) {
             loaded_slots.insert(slot);
         }
@@ -679,7 +721,7 @@ pub(super) struct RangeForInfo {
 }
 
 fn iterator_receiver(loop_stmt: &LoopStmt, context: &RenderContext<'_>) -> Option<Expr> {
-    let (branch, prefix) = loop_stmt.cond_insns.split_last()?;
+    let (branch, prefix) = context.block_code(loop_stmt.cond_block).split_last()?;
     if !matches!(
         (branch.opcode, loop_stmt.cond_negated),
         (opc::ifeq, true) | (opc::ifne, false)
@@ -705,7 +747,7 @@ pub(super) fn try_detect_range_for(
     loop_stmt: &LoopStmt,
     context: &RenderContext<'_>,
 ) -> Option<RangeForInfo> {
-    let (branch, prefix) = loop_stmt.cond_insns.split_last()?;
+    let (branch, prefix) = context.block_code(loop_stmt.cond_block).split_last()?;
     let inclusive = match (branch.opcode, loop_stmt.cond_negated) {
         (opc::if_icmpgt, true) | (opc::if_icmple, false) => true,
         (opc::if_icmpge, true) | (opc::if_icmplt, false) => false,
@@ -825,12 +867,12 @@ pub(super) fn render_when(
     w: &mut IndentWriter,
 ) {
     let pool = context.pool;
-    let switch_pos = s
-        .switch_insns
+    let switch_pos = context
+        .block_code(s.switch_block)
         .iter()
         .position(|i| matches!(i.opcode, 0xaa | 0xab))
         .unwrap_or(0);
-    let sim_insns = &s.switch_insns[..switch_pos];
+    let sim_insns = &context.block_code(s.switch_block)[..switch_pos];
     let entry = context.block_entry(s.switch_block);
     let result = context.simulate_state(sim_insns, &entry);
     let raw_expr = result.stack_out.last().map(|s| &s.expr);
@@ -868,7 +910,12 @@ pub(super) fn render_when(
         if let Some((subject, enum_map)) = detect_kotlin_enum_when(expr, context) {
             w.line(&format!("when ({}) {{", subject));
             w.indent();
-            for arm in &s.arms {
+            for arm in s
+                .arms
+                .iter()
+                .filter(|a| a.value.is_some())
+                .chain(s.arms.iter().filter(|a| a.value.is_none()))
+            {
                 match arm.value {
                     Some(v) => {
                         if let Some(name) = enum_map.get(&v) {
@@ -896,13 +943,23 @@ pub(super) fn render_when(
             let hash_map = build_string_hash_map(pool);
             w.line(&format!("when ({}) {{", subject));
             w.indent();
-            for arm in &s.arms {
+            for arm in s
+                .arms
+                .iter()
+                .filter(|a| a.value.is_some())
+                .chain(s.arms.iter().filter(|a| a.value.is_none()))
+            {
                 match arm.value {
                     Some(v) => {
                         if let Some(literals) = hash_map.get(&v) {
-                            for lit in literals {
-                                w.line(&format!("\"{}\" -> {{", lit.replace('"', "\\\"")));
-                            }
+                            let labels = literals
+                                .iter()
+                                .map(|s| crate::codegen::expr_writer::quoted_string(s, true))
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .into_iter()
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            w.line(&format!("{labels} -> {{"));
                         } else {
                             w.line(&format!("{} -> {{", v));
                         }
@@ -927,7 +984,12 @@ pub(super) fn render_when(
 
     w.line(&format!("when ({}) {{", expr_str));
     w.indent();
-    for arm in &s.arms {
+    for arm in s
+        .arms
+        .iter()
+        .filter(|a| a.value.is_some())
+        .chain(s.arms.iter().filter(|a| a.value.is_none()))
+    {
         match arm.value {
             Some(v) => w.line(&format!("{} -> {{", v)),
             None => w.line("else -> {"),
@@ -950,7 +1012,7 @@ fn find_switch_return_expr(
         Stmt::Block(block) => {
             let entry = context.block_entry(block.block_id);
             context
-                .simulate_state(&block.instructions, &entry)
+                .simulate_state(context.statement_code(block), &entry)
                 .stmts
                 .into_iter()
                 .find_map(|expression| match expression {
@@ -1078,8 +1140,7 @@ pub(super) fn render_try_catch(
     render_stmt(arena, s.try_body, context, w);
     w.dedent();
     for clause in &s.catches {
-        let var =
-            kotlin_catch_var_name(arena, clause.body, &context.lvt).unwrap_or_else(|| "e".into());
+        let var = kotlin_catch_var_name(arena, clause.body, context).unwrap_or_else(|| "e".into());
         let type_str = clause
             .catch_type
             .as_deref()
@@ -1106,12 +1167,16 @@ pub(super) fn render_try_catch(
     w.line("}");
 }
 
-fn kotlin_catch_var_name(arena: &StmtArena, body: StmtId, lvt: &[LvtEntry]) -> Option<String> {
+fn kotlin_catch_var_name(
+    arena: &StmtArena,
+    body: StmtId,
+    context: &RenderContext<'_>,
+) -> Option<String> {
     let mut id = body;
     loop {
         match arena.get(id) {
             Stmt::Block(block) => {
-                let first = block.instructions.first()?;
+                let first = context.statement_code(block).first()?;
                 let slot = match first.kind {
                     InsnKind::LocalVar { index } if first.opcode == opc::astore => index,
                     _ => match first.opcode {
@@ -1122,7 +1187,8 @@ fn kotlin_catch_var_name(arena: &StmtArena, body: StmtId, lvt: &[LvtEntry]) -> O
                         _ => return None,
                     },
                 };
-                return lvt
+                return context
+                    .lvt
                     .iter()
                     .find(|entry| entry.slot == slot)
                     .map(|entry| kotlin_identifier(&entry.name));

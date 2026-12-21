@@ -1,6 +1,6 @@
 # Abyssflower
 
-A Kotlin-first JVM decompiler written in Rust.
+A Kotlin-first JVM and Android bytecode decompiler written in Rust.
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -8,6 +8,10 @@ Abyssflower turns `.class` files back into readable Kotlin, using the Kotlin
 `@Metadata` annotation to restore constructs that the bytecode erases: data
 classes, companions, extension receivers, nullability, and expression idioms.
 Java output is available for classes without usable Kotlin metadata.
+
+The current source tree also reads DEX (including 041 containers), CompactDEX
+001 and MultiDex APK files. See the
+[Android guide](docs/ANDROID.md) for Smali, source and resource extraction.
 
 ## 0.4.0
 
@@ -28,7 +32,7 @@ file. On Linux and macOS, run `chmod +x` on the downloaded executable.
 
 ## Quick start
 
-To build from source, use a stable Rust toolchain with Cargo ([rustup](https://rustup.rs/))
+To build from source, use Rust 1.98 or newer with Cargo ([rustup](https://rustup.rs/))
 and run the commands below from the repository root. Decompiling `.class` files needs
 no Java, Kotlin, or JVM runtime. Recompiling the Kotlin fixtures for the
 comparison suite is separate and does need a JDK and compiler.

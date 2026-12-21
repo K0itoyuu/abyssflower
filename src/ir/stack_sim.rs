@@ -11,12 +11,8 @@ use crate::types::java_type::JavaType;
 
 // ── SlotInfo ─────────────────────────────────────────────────────────────
 
-/// A typed slot on the operand stack.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SlotInfo {
-    pub expr: Expr,
-    pub ty: JavaType,
-}
+/// Stack slots carry the same typed values as the register frontend.
+pub use super::Value as SlotInfo;
 
 impl SlotInfo {
     fn new(expr: Expr, ty: JavaType) -> Self {
@@ -1017,7 +1013,7 @@ fn class_constant_type(name: &str) -> JavaType {
     JavaType::object(name)
 }
 
-fn coerce_boolean_expression(expr: &mut Expr) {
+pub(super) fn coerce_boolean_expression(expr: &mut Expr) {
     match expr {
         Expr::Const(constant) if matches!(constant.value, ConstValue::Int(0 | 1)) => {
             constant.ty = JavaType::BOOLEAN;

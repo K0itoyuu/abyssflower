@@ -23,6 +23,7 @@ pub enum DecompileLanguage {
     Auto,
     Java,
     Kotlin,
+    Smali,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +352,11 @@ impl Decompiler {
         let mut diagnostics = Vec::new();
         let kotlin = is_kotlin_class(class);
         let (source, language) = match self.options.language {
+            DecompileLanguage::Smali => {
+                return Err(DecompileError::Android(
+                    "Smali output requires DEX or APK input".into(),
+                ))
+            }
             DecompileLanguage::Java => (render_class(class), DecompileLanguage::Java),
             DecompileLanguage::Kotlin => (
                 try_render_kotlin_class(class).ok_or(DecompileError::InvalidKotlinMetadata)?,
@@ -409,11 +415,11 @@ fn collect_class_paths(root: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn zip_io_error(error: zip::result::ZipError) -> DecompileError {
+pub(crate) fn zip_io_error(error: zip::result::ZipError) -> DecompileError {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error).into()
 }
 
-fn source_diagnostics(source: &str) -> Vec<DecompileDiagnostic> {
+pub(crate) fn source_diagnostics(source: &str) -> Vec<DecompileDiagnostic> {
     let has_opaque = source.contains("/*opaque") || source.contains("/* opaque");
     let has_unresolved = [
         "/*?*/",
@@ -494,7 +500,7 @@ pub fn validate_class_name(name: &str) -> Result<()> {
     }
 }
 
-fn enforce_size(actual: u64, limit: u64) -> Result<()> {
+pub(crate) fn enforce_size(actual: u64, limit: u64) -> Result<()> {
     if actual > limit {
         Err(DecompileError::InputTooLarge { actual, limit })
     } else {
@@ -502,7 +508,7 @@ fn enforce_size(actual: u64, limit: u64) -> Result<()> {
     }
 }
 
-fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut reader: Take<_> = reader.take(limit.saturating_add(1));
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;

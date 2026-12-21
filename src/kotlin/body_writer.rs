@@ -53,6 +53,74 @@ pub fn decompile_kotlin_body_with_bindings(
     )
 }
 
+/// Arithmetic and ordinary value flow can go straight to the shared writer.
+/// Inline markers, calls and coroutine protocols need Kotlin-specific recovery.
+pub(crate) fn direct_body(ir: &crate::ir::MethodIr) -> bool {
+    use crate::ir::{Exit, IrInstruction};
+    ir.blocks.iter().all(|b| {
+        if matches!(b.exit, Exit::Throw(_))
+            || b.instructions.iter().any(|op| match op {
+                IrInstruction::Assign { target, .. } => !target.ty.is_primitive(),
+                IrInstruction::Effect(_) | IrInstruction::UninitializedAllocation(_) => true,
+                IrInstruction::Catch(_) => false,
+            })
+        {
+            return false;
+        }
+        b.expressions().all(|expr| {
+            let mut valid = true;
+            expr.visit(&mut |e| {
+                valid &= match e {
+                    Expr::BinOp(op, ..) => !matches!(
+                        op,
+                        BinOp::LCmp | BinOp::FCmpL | BinOp::FCmpG | BinOp::DCmpL | BinOp::DCmpG
+                    ),
+                    Expr::LocalVar(_)
+                    | Expr::Const(_)
+                    | Expr::UnOp(..)
+                    | Expr::Cast(..)
+                    | Expr::ArrayLength(_)
+                    | Expr::ArrayLoad { .. } => true,
+                    _ => false,
+                };
+            });
+            valid
+        })
+    })
+}
+
+fn kotlin_ir_body(ir: &crate::ir::MethodIr, params: &[String], indent: usize) -> Option<String> {
+    if !direct_body(ir) {
+        return None;
+    }
+    render_ir_body(ir, params, indent)
+}
+
+fn render_ir_body(ir: &crate::ir::MethodIr, params: &[String], indent: usize) -> Option<String> {
+    use crate::codegen::method_ir::{render, Syntax};
+    let expression = |e: &Expr| {
+        let mut value = e.clone();
+        value.visit_mut(&mut |e| {
+            if let Expr::LocalVar(v) = e {
+                if let Some(i) = ir.parameters.iter().position(|p| p.slot == v.slot) {
+                    if let Some(name) = params.get(i).filter(|s| !s.is_empty()) {
+                        v.name = Some(name.clone());
+                    }
+                }
+            }
+        });
+        kt_render_expr(&value)
+    };
+    render(
+        ir,
+        Syntax {
+            kotlin: true,
+            expression: &expression,
+            type_name: &kt_type_name_from_java,
+        },
+        indent,
+    )
+}
 pub(crate) fn decompile_kotlin_body_in_group(
     m: &Method,
     cf: &ClassFile,
@@ -61,6 +129,11 @@ pub(crate) fn decompile_kotlin_body_in_group(
     dispatch_receiver_label: Option<&str>,
     group: &KotlinGroupContext<'_>,
 ) -> Option<String> {
+    if let Some(ir) = m.ir() {
+        if let Some(body) = kotlin_ir_body(ir, parameter_names, indent) {
+            return Some(body);
+        }
+    }
     let original_code = m.code()?;
     let normalized_code = normalize_coroutine_state_machine(m, original_code, cf);
     let is_coroutine_state_machine = normalized_code.is_some();
@@ -76,10 +149,35 @@ pub(crate) fn decompile_kotlin_body_in_group(
         .with_shared_lambda_bootstrap(lambda_bootstrap)
         .with_coroutine_state_machine(is_coroutine_state_machine)
         .with_cfg_entries(&cfg);
+    if m.ir().is_none() && !is_coroutine_state_machine && !context.has_stack_join(&cfg) {
+        if let Some(ir) = crate::ir::MethodIr::lift_stack(&cfg, &context, m) {
+            if ir.blocks.len() == 1 || ir.needs_outer_bindings() {
+                if let Some(body) = kotlin_ir_body(&ir, parameter_names, indent) {
+                    return Some(body);
+                }
+            }
+        }
+    }
+    // If a cyclic stack join has no finite expression, use the register IR.
+    // Its instructions already bind the values on the incoming paths.
+    if let Some(ir) = m.ir() {
+        if context.block_entries.values().any(|state| {
+            state
+                .stack
+                .iter()
+                .any(|v| matches!(v.expr, Expr::Opaque { opcode: 0, .. }))
+        }) {
+            if let Some(body) = render_ir_body(ir, parameter_names, indent) {
+                return Some(body);
+            }
+        }
+    }
     let context = RenderContext::new(context, group);
 
     if let Some(result) = expressions::render_expression_method(&context, &cfg, indent) {
-        return Some(result);
+        if !result.contains("/* opaque ") && !result.contains("/* ? */") {
+            return Some(result);
+        }
     }
 
     // Expression trees preserve single evaluation through ?. and ?:. Bodies
@@ -114,15 +212,23 @@ pub(crate) fn decompile_kotlin_body_in_group(
     }
 
     let (arena, root) = recover_with_branch_convergence(&cfg, context.dominators(&cfg), code);
+    if crate::codegen::method_ir::excessive_expansion(&arena, root) {
+        return render_ir_body(m.ir()?, parameter_names, indent);
+    }
 
     let is_void_or_ctor = m.is_constructor() || m.descriptor.ends_with(")V");
-    Some(render_kotlin_method_body(
-        &arena,
-        root,
-        &context,
-        indent,
-        is_void_or_ctor,
-    ))
+    let body = render_kotlin_method_body(&arena, root, &context, indent, is_void_or_ctor);
+    // A JVM stack merge can lose the receiver of a call or the value
+    // reaching a return. DEX still has the explicit register definitions.
+    if body.contains("/* opaque ") || body.contains("/* ? */") {
+        if let Some(recovered) = m
+            .ir()
+            .and_then(|ir| render_ir_body(ir, parameter_names, indent))
+        {
+            return Some(recovered);
+        }
+    }
+    Some(body)
 }
 
 fn fast_path_result_is_complete(result: &str, context: &RenderContext<'_>) -> bool {
@@ -649,6 +755,9 @@ fn replace_kotlin_function_object_constructors(
     // A function object's body may recursively instantiate the same class.
     // Revisiting it would expand recursive source exponentially.
     for (constructor, lambda, capture_count) in context.function_objects() {
+        if !body.contains(constructor) {
+            continue;
+        }
         let (next, _) =
             replace_balanced_constructor_calls(&body, constructor, lambda, *capture_count);
         body = next;
@@ -1511,10 +1620,12 @@ fn try_render_when_expression_method(context: &RenderContext<'_>, indent: usize)
 
     // Get the switch expression from the stack
     let switch_expr = pre_result.stack_out.last()?;
+    let mut selector = switch_expr.expr.clone();
+    super::writer::resolve_enum_locals(&mut selector, &pre_result.stmts);
 
     // Detect if this is a Kotlin enum when-mapping pattern
     let (subject_str, case_map) =
-        if let Some((subj, map)) = detect_kotlin_enum_when(&switch_expr.expr, context) {
+        if let Some((subj, map)) = detect_kotlin_enum_when(&selector, context) {
             (subj, Some(map))
         } else {
             (kt_render_expr(&switch_expr.expr), None)
@@ -2234,13 +2345,13 @@ fn kt_render_const(c: &ConstExpr) -> String {
         ConstValue::Double(v) if *v == f64::MAX => "Double.MAX_VALUE".into(),
         ConstValue::Double(v) if *v == -f64::MAX => "-Double.MAX_VALUE".into(),
         ConstValue::Double(v) => v.to_string(),
-        ConstValue::StringRef(s) => format!("\"{}\"", s.replace('"', "\\\"").replace('\n', "\\n")),
+        ConstValue::StringRef(s) => crate::codegen::expr_writer::quoted_string(s, true),
         ConstValue::ClassRef(s) => format!("{}::class.java", kotlin_class_name(s)),
         ConstValue::Null => "null".into(),
     }
 }
 
-fn render_kotlin_char_literal(value: i32) -> String {
+pub(super) fn render_kotlin_char_literal(value: i32) -> String {
     if !(0..=u16::MAX as i32).contains(&value) {
         return format!("({value}).toChar()");
     }
@@ -2916,7 +3027,7 @@ fn render_stmt(arena: &StmtArena, id: StmtId, context: &RenderContext<'_>, w: &m
 
         Stmt::Block(b) => {
             let entry = context.block_entry(b.block_id);
-            let result = context.simulate_state(&b.instructions, &entry);
+            let result = context.simulate_state(context.statement_code(b), &entry);
             kt_emit_stmts(&result.stmts, context, w);
         }
 
@@ -2936,9 +3047,13 @@ fn render_stmt(arena: &StmtArena, id: StmtId, context: &RenderContext<'_>, w: &m
         }
 
         Stmt::BreakIf(s) => {
-            emit_branch_prefix(s.cond_block, &s.cond_insns, context, w);
-            let condition =
-                extract_branch_condition(s.cond_block, &s.cond_insns, context, s.negated);
+            emit_branch_prefix(s.cond_block, context.block_code(s.cond_block), context, w);
+            let condition = extract_branch_condition(
+                s.cond_block,
+                context.block_code(s.cond_block),
+                context,
+                s.negated,
+            );
             w.line(&format!("if ({condition}) {{"));
             w.indent();
             w.line("break");

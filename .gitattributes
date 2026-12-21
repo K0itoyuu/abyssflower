@@ -4,3 +4,7 @@
 /tests/kotlin_data/NOTICE.txt -text
 /tests/kotlin_data/COPYRIGHT.txt -text
 /tests/kotlin_classes/** binary
+/tests/android/*.dex binary
+/tests/android/*.apk binary
+/tests/android/*.class binary
+/tests/android/*.cdex binary

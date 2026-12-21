@@ -108,7 +108,7 @@ fn render_stmt_stacked(
         Stmt::Exit => vec![],
 
         Stmt::Block(b) => {
-            let result = context.simulate(&b.instructions, initial_stack);
+            let result = context.simulate(context.statement_code(b), initial_stack);
             emit_stmts(&result.stmts, context, w);
             result.stack_out
         }
@@ -139,7 +139,8 @@ fn render_stmt_stacked(
                                 // Emit any side-effecting stmts from the outermost If's
                                 // cond block (e.g. `module = Instance;`) before the ternary.
                                 if let Stmt::If(s) = arena.get(child) {
-                                    let pre = cond_pre_stmts(&s.cond_insns, context);
+                                    let pre =
+                                        cond_pre_stmts(context.block_code(s.cond_block), context);
                                     if !pre.is_empty() {
                                         emit_stmts(&pre, context, w);
                                     }
@@ -214,14 +215,14 @@ fn render_stmt_stacked(
                                                     {
                                                         // Emit cond pre-stmts for both outer and inner.
                                                         let pre_o = cond_pre_stmts(
-                                                            &outer_s.cond_insns,
+                                                            context.block_code(outer_s.cond_block),
                                                             context,
                                                         );
                                                         if !pre_o.is_empty() {
                                                             emit_stmts(&pre_o, context, w);
                                                         }
                                                         let pre_i = cond_pre_stmts(
-                                                            &inner_s.cond_insns,
+                                                            context.block_code(inner_s.cond_block),
                                                             context,
                                                         );
                                                         if !pre_i.is_empty() {
@@ -229,13 +230,13 @@ fn render_stmt_stacked(
                                                         }
                                                         // Build compound `A && B` condition.
                                                         let outer_cond = condition_from_block_insns(
-                                                            &outer_s.cond_insns,
+                                                            context.block_code(outer_s.cond_block),
                                                             context,
                                                             outer_s.negated,
                                                         );
                                                         // Negate inner to get the "interesting" (else) path.
                                                         let inner_cond = condition_from_block_insns(
-                                                            &inner_s.cond_insns,
+                                                            context.block_code(inner_s.cond_block),
                                                             context,
                                                             !inner_s.negated,
                                                         );
@@ -279,11 +280,16 @@ fn render_stmt_stacked(
                                 // Prepend any pre-condition values pushed by the outer If.
                                 let mut new_stack = if let Stmt::If(s) = arena.get(child) {
                                     // Emit side-effecting stmts from the cond block first.
-                                    let pre = cond_pre_stmts(&s.cond_insns, context);
+                                    let pre =
+                                        cond_pre_stmts(context.block_code(s.cond_block), context);
                                     if !pre.is_empty() {
                                         emit_stmts(&pre, context, w);
                                     }
-                                    cond_base_stack(&s.cond_insns, stack.clone(), context)
+                                    cond_base_stack(
+                                        context.block_code(s.cond_block),
+                                        stack.clone(),
+                                        context,
+                                    )
                                 } else {
                                     stack.clone()
                                 };
@@ -308,7 +314,11 @@ fn render_stmt_stacked(
             // have consumed their operands.  Both arms inherit this base stack, so
             // blocks that start with `xreturn` (consuming a value pushed by their
             // predecessor) get the right initial_stack instead of an empty one.
-            let cbs = cond_base_stack(&s.cond_insns, initial_stack.clone(), context);
+            let cbs = cond_base_stack(
+                context.block_code(s.cond_block),
+                initial_stack.clone(),
+                context,
+            );
 
             // ── Compound-condition return-ternary fold ─────────────────────
             if let Some((conds, then_val, else_val)) =
@@ -335,7 +345,11 @@ fn render_stmt_stacked(
                     extract_return_expr(arena, s.then_branch, cbs.clone(), context),
                     extract_return_expr(arena, else_id, cbs.clone(), context),
                 ) {
-                    let cond = condition_from_block_insns(&s.cond_insns, context, s.negated);
+                    let cond = condition_from_block_insns(
+                        context.block_code(s.cond_block),
+                        context,
+                        s.negated,
+                    );
                     let ternary = Expr::Ternary {
                         cond: cond.into(),
                         then_expr: Box::new(then_ret),
@@ -357,7 +371,11 @@ fn render_stmt_stacked(
                 .unwrap_or_else(|| cbs.clone());
 
             if then_residual.len() == else_residual.len() && !then_residual.is_empty() {
-                let cond = condition_from_block_insns(&s.cond_insns, context, s.negated);
+                let cond = condition_from_block_insns(
+                    context.block_code(s.cond_block),
+                    context,
+                    s.negated,
+                );
                 return then_residual
                     .into_iter()
                     .zip(else_residual)
@@ -375,7 +393,11 @@ fn render_stmt_stacked(
                 if let Some((inner_conds, then_slot)) =
                     try_extract_guard_chain_value(arena, s.then_branch, context)
                 {
-                    let outer_cond = condition_from_block_insns(&s.cond_insns, context, s.negated);
+                    let outer_cond = condition_from_block_insns(
+                        context.block_code(s.cond_block),
+                        context,
+                        s.negated,
+                    );
                     let mut all_conds = vec![outer_cond];
                     all_conds.extend(inner_conds);
                     let compound_cond = all_conds.join(" && ");
@@ -405,8 +427,8 @@ fn render_stmt_stacked(
         }
 
         Stmt::BreakIf(s) => {
-            let branch_idx = s
-                .cond_insns
+            let branch_idx = context
+                .block_code(s.cond_block)
                 .iter()
                 .rposition(|instruction| {
                     use crate::classfile::opcodes::opc;
@@ -430,12 +452,13 @@ fn render_stmt_stacked(
                             | opc::ifnonnull
                     )
                 })
-                .unwrap_or(s.cond_insns.len());
+                .unwrap_or(context.block_code(s.cond_block).len());
             let entry = context.block_entry(s.cond_block);
-            let result = context.simulate_state(&s.cond_insns[..branch_idx], &entry);
+            let result =
+                context.simulate_state(&context.block_code(s.cond_block)[..branch_idx], &entry);
             emit_stmts(&result.stmts, context, w);
-            let branch_opcode = s
-                .cond_insns
+            let branch_opcode = context
+                .block_code(s.cond_block)
                 .get(branch_idx)
                 .map(|instruction| instruction.opcode)
                 .unwrap_or(crate::classfile::opcodes::opc::ifeq);
@@ -488,7 +511,7 @@ fn silent_eval(
     match arena.get(id) {
         Stmt::Exit => vec![],
         Stmt::Block(b) => {
-            let result = context.simulate(&b.instructions, initial_stack);
+            let result = context.simulate(context.statement_code(b), initial_stack);
             // Only propagate if the block produced no visible statements
             // (i.e. it only pushed a value — no assignments, calls, returns).
             if result.stmts.is_empty() {
@@ -505,14 +528,18 @@ fn silent_eval(
             stack
         }
         Stmt::If(s) => {
-            let base = cond_base_stack(&s.cond_insns, initial_stack, context);
+            let base = cond_base_stack(context.block_code(s.cond_block), initial_stack, context);
             let then_r = silent_eval(arena, s.then_branch, base.clone(), context);
             let else_r = s
                 .else_branch
                 .map(|e| silent_eval(arena, e, base.clone(), context))
                 .unwrap_or_else(|| base.clone());
             if then_r.len() == else_r.len() && !then_r.is_empty() {
-                let cond = condition_from_block_insns(&s.cond_insns, context, s.negated);
+                let cond = condition_from_block_insns(
+                    context.block_code(s.cond_block),
+                    context,
+                    s.negated,
+                );
                 then_r
                     .into_iter()
                     .zip(else_r)
@@ -524,7 +551,11 @@ fn silent_eval(
                 if let Some((inner_conds, then_slot)) =
                     try_extract_guard_chain_value(arena, s.then_branch, context)
                 {
-                    let outer_cond = condition_from_block_insns(&s.cond_insns, context, s.negated);
+                    let outer_cond = condition_from_block_insns(
+                        context.block_code(s.cond_block),
+                        context,
+                        s.negated,
+                    );
                     let mut all_conds = vec![outer_cond];
                     all_conds.extend(inner_conds);
                     let compound_cond = all_conds.join(" && ");
@@ -554,12 +585,15 @@ fn switch_stack_state(
     initial_stack: Vec<SlotInfo>,
     context: &RenderContext<'_>,
 ) -> Option<(SlotInfo, Vec<SlotInfo>)> {
-    let switch_pos = switch
-        .switch_insns
+    let switch_pos = context
+        .block_code(switch.switch_block)
         .iter()
         .rposition(|instruction| matches!(instruction.opcode, 0xaa | 0xab))?;
     let mut stack = context
-        .simulate(&switch.switch_insns[..switch_pos], initial_stack)
+        .simulate(
+            &context.block_code(switch.switch_block)[..switch_pos],
+            initial_stack,
+        )
         .stack_out;
     let selector = stack.pop()?;
     Some((selector, stack))
@@ -862,4 +896,5 @@ fn strip_string_valueof(expr: &Expr) -> String {
 }
 
 mod control_flow;
+pub(crate) use control_flow::stmt_terminates;
 use control_flow::*;

@@ -67,6 +67,12 @@ result. The collecting methods remain available and sort their complete results
 by class name. See [Performance and memory](PERFORMANCE.md) for batching and
 memory behavior.
 
+## Android
+
+See [Android bytecode and resources](ANDROID.md) for DEX (including 041), CompactDEX 001,
+MultiDex APK, Smali, binary XML and the Rust analysis API. For split CompactDEX
+input, use `abyssflower classes.cdex --cdex-data shared.bin`.
+
 ## MCP server
 
 Run as an [MCP](https://modelcontextprotocol.io) server over stdio to expose
@@ -98,6 +104,7 @@ Exposed tools:
 | --- | --- | --- |
 | `decompile_file` | `path` | Decompile a `.class` file at the given path |
 | `decompile_jar_entry` | `jar_path`, `class_path` | Decompile one class entry from a JAR |
+| `decompile_android_class` | `path`, `class_name`, optional `smali` | Decompile a named class in a DEX, CompactDEX or APK |
 | `decompile_bytes` | `bytes_base64` | Decompile base64-encoded `.class` bytes |
 
 ## Shared library (DLL / SO / dylib)
@@ -124,6 +131,9 @@ char* abyssflower_decompile_file(const char* path);
 
 // Decompile a class entry from a JAR file
 char* abyssflower_decompile_jar_entry(const char* jar_path, const char* class_path);
+
+// Read one DEX, CompactDEX or APK class. Use 0 for automatic source selection or 1 for Smali.
+char* abyssflower_decompile_android_class(const char* path, const char* class_name, uint8_t smali);
 
 // Free a returned string (must call after using the result)
 void abyssflower_free(char* ptr);

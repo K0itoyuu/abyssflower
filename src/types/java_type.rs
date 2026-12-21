@@ -5,12 +5,76 @@
 /// for the common case (most types have array_dim == 0).
 use std::fmt;
 
+pub(crate) fn is_java_keyword(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "abstract",
+        "assert",
+        "boolean",
+        "break",
+        "byte",
+        "case",
+        "catch",
+        "char",
+        "class",
+        "const",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extends",
+        "false",
+        "final",
+        "finally",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "implements",
+        "import",
+        "instanceof",
+        "int",
+        "interface",
+        "long",
+        "native",
+        "new",
+        "null",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "short",
+        "static",
+        "strictfp",
+        "super",
+        "switch",
+        "synchronized",
+        "this",
+        "throw",
+        "throws",
+        "transient",
+        "true",
+        "try",
+        "void",
+        "volatile",
+        "while",
+        "_",
+    ];
+    KEYWORDS.contains(&name)
+}
+
 /// Convert a JVM binary class name to a Java source-level name.
 ///
 /// Named member classes use `Outer$Inner` in bytecode and `Outer.Inner` in
 /// source. Anonymous and compiler-generated classes have segments such as
 /// `$1`; those separators must remain `$` because `.1` is not valid Java.
 pub fn binary_name_to_source(name: &str) -> String {
+    // D8 emits standalone classes with a double-dollar separator.
+    if name.contains("$$ExternalSynthetic") {
+        return name.replace('/', ".");
+    }
     let mut source = String::with_capacity(name.len());
     let mut chars = name.chars().peekable();
 
@@ -27,6 +91,19 @@ pub fn binary_name_to_source(name: &str) -> String {
         }
     }
 
+    if source.split('.').any(is_java_keyword) {
+        return source
+            .split('.')
+            .map(|part| {
+                if is_java_keyword(part) {
+                    format!("{part}_")
+                } else {
+                    part.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+    }
     source
 }
 
