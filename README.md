@@ -13,21 +13,22 @@ The current source tree also reads DEX (including 041 containers), CompactDEX
 001 and MultiDex APK files. See the
 [Android guide](docs/ANDROID.md) for Smali, source and resource extraction.
 
-## 0.4.0
+## 0.5.0
 
-This release adds bounded-batch archive output, incremental bulk APIs, and
-recovery fixes verified against official Kotlin compiler fixtures.
+This release adds Android DEX, CompactDEX, and APK decompilation (including
+Smali and resource extraction), improves Java and Kotlin recovery, and adds
+a low-memory mode for large APKs.
 
-Download a native executable from [the 0.4.0 release](https://github.com/K0itoyuu/abyssflower/releases/tag/v0.4.0):
+Download a native executable from [the 0.5.0 release](https://github.com/K0itoyuu/abyssflower/releases/tag/v0.5.0):
 
 | Platform | x86_64 | ARM64 |
 | --- | --- | --- |
-| Linux | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-linux-x86_64) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-linux-aarch64) |
-| macOS | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-macos-x86_64) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-macos-aarch64) |
-| Windows | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-windows-x86_64.exe) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/abyssflower-windows-aarch64.exe) |
+| Linux | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.5.0/abyssflower-linux-x86_64) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.5.0/abyssflower-linux-aarch64) |
+| macOS | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.5.0/abyssflower-macos-x86_64) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.5.0/abyssflower-macos-aarch64) |
+| Windows | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.5.0/abyssflower-windows-x86_64.exe) | [Download](https://github.com/K0itoyuu/abyssflower/releases/download/v0.5.0/abyssflower-windows-aarch64.exe) |
 
 The release also includes shared libraries and a
-[SHA256SUMS](https://github.com/K0itoyuu/abyssflower/releases/download/v0.4.0/SHA256SUMS)
+[SHA256SUMS](https://github.com/K0itoyuu/abyssflower/releases/download/v0.5.0/SHA256SUMS)
 file. On Linux and macOS, run `chmod +x` on the downloaded executable.
 
 ## Quick start
